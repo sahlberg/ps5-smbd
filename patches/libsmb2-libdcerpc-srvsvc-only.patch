@@ -1,0 +1,72 @@
+libdcerpc with srvsvc alone: the one interface src/rpc.c serves. The other interfaces' coders, the endpoint
+mapper (which wants <arpa/inet.h>, missing on the PS2) and the tests are not built, and CMake takes the PS2's
+toolchain (CMAKE_SYSTEM_NAME Generic) as well as Linux and FreeBSD (the PS5's).
+
+diff -ru a/libdcerpc/CMakeLists.txt b/libdcerpc/CMakeLists.txt
+--- a/libdcerpc/CMakeLists.txt	2026-11-28 13:57:40.647533559 +1000
++++ b/libdcerpc/CMakeLists.txt	2026-11-28 13:57:40.665383056 +1000
+@@ -9,7 +9,7 @@
+   cmake_minimum_required(VERSION 3.10)
+   project(libdcerpc VERSION ${LIBDCERPC_VERSION} LANGUAGES C)
+ 
+-  if(NOT CMAKE_SYSTEM_NAME MATCHES "^(Linux|FreeBSD)$")
++  if(NOT CMAKE_SYSTEM_NAME MATCHES "^(Linux|FreeBSD|Generic)$")
+     message(FATAL_ERROR "libdcerpc is only supported on Linux")
+   endif()
+ 
+@@ -62,7 +62,6 @@
+ set(DCERPC_LIB_SOURCES
+     dcerpc.c
+     dcerpc-dtyp.c
+-    dcerpc-epm.c
+     dcerpc-server.c
+     dcerpc-unicode.c
+     schannel.c
+@@ -73,7 +72,7 @@
+ # generated from <iface>/<iface>.idl. The <iface>_* syms are kept in the
+ # source tree and must match the IDL; "make -C <iface> update" in an
+ # autotools build rewrites them.
+-set(DCERPC_IDL_IFACES srvsvc wkssvc winreg lsa samr dssetup netlogon epm)
++set(DCERPC_IDL_IFACES srvsvc)
+ 
+ find_program(PYTHON3 python3)
+ if(NOT PYTHON3)
+@@ -146,5 +145,3 @@
+   add_subdirectory(examples)
+ endif()
+ 
+-enable_testing()
+-add_subdirectory(tests)
+diff -ru a/libdcerpc/dcerpc.c b/libdcerpc/dcerpc.c
+--- a/libdcerpc/dcerpc.c	2026-10-31 11:52:08.000000000 +1000
++++ b/libdcerpc/dcerpc.c	2026-11-28 13:57:40.667790221 +1000
+@@ -83,14 +83,7 @@
+ #include <dcerpc/dcerpc.h>
+ #include <dcerpc/dcerpc-dtyp.h>
+ #include <dcerpc/srvsvc.h>
+-#include <dcerpc/lsa.h>
+-#include <dcerpc/wkssvc.h>
+-#include <dcerpc/samr.h>
+-#include <dcerpc/dssetup.h>
+-#include <dcerpc/netlogon.h>
+-#include <dcerpc/winreg.h>
+ #include <dcerpc/schannel.h>
+-#include <dcerpc/epm.h>
+ #include "dcerpc-private.h"
+ 
+ struct dcerpc_service *dcerpc_services = NULL;
+@@ -1043,14 +1036,6 @@
+         ctx->packed_drep[0] |= DCERPC_DR_LITTLE_ENDIAN;
+ 
+         dcerpc_register_coder("srvsvc", &srvsvc_interface, srvsvc_procs);
+-        dcerpc_register_coder("lsarpc", &lsa_interface, lsa_procs);
+-        dcerpc_register_coder("wkssvc", &wkssvc_interface, wkssvc_procs);
+-        dcerpc_register_coder("samr", &samr_interface, samr_procs);
+-        dcerpc_register_service("dssetup", "lsarpc", &dssetup_interface,
+-                                dssetup_procs);
+-        dcerpc_register_coder("netlogon", &netlogon_interface, netlogon_procs);
+-        dcerpc_register_coder("winreg", &winreg_interface, winreg_procs);
+-        dcerpc_register_coder("epmapper", &epm_interface, epm_procs);
+ 
+         return ctx;
+ }

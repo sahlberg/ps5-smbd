@@ -4,6 +4,10 @@ The [ps3 fork](https://github.com/sahlberg/ps5-smbd/tree/ps3) contains a port to
 ## PS2
 
 The two memory cards are exported as shares named `mc0` and `mc1`: `\\<ip>\mc0` and `\\<ip>\mc1`.
+FAT/exFAT USB drives are `usb0` and `usb1` (numbered in the order they are found, not by port). On a fat
+PS2 the hard drive is there too: APA as `hdd0` (and `hdd1`), each PFS partition a folder, or FAT/exFAT as
+`ata0` (and `ata1`); they are left out when there is no such drive, as on a slim. `\\<ip>` alone lists
+the shares (srvsvc).
 Username `ps5`, password `ps5`.
 
 <p align="center"><img src="docs/media/logo.png" width="520" alt="ps5-smbd, SMB server payload"></p>

@@ -23,6 +23,7 @@ struct share {
 extern struct share smbd_shares[SMBD_MAX_SHARES];
 extern int smbd_share_count;
 void shares_refresh(void);
+void shares_add(const char *name, const char *root); /* the PS2's, at start */
 int share_available(int index);
 /* 1 and the device a share's folder is on, or 0 when the share is not there now (a device may be 0) */
 int share_device(int index, unsigned long long *device);

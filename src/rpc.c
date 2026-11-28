@@ -95,14 +95,14 @@ static int share_enum(struct dcerpc_context *dce, struct dcerpc_pdu *pdu, void *
 		rep->InfoStruct.ShareInfo.Level1.EntriesRead = (uint32_t)n;
 		rep->InfoStruct.ShareInfo.Level1.Buffer = b;
 	} else {
-		smbd_log("srvsvc: share list level %u not answered", req->InfoStruct.Level);
+		smbd_log("srvsvc: share list level %u not answered", (unsigned)req->InfoStruct.Level);
 		rep->TotalEntries = 0;
 		rep->status = ERROR_INVALID_LEVEL;
 		return 0;
 	}
 	rep->status = 0;
 	if (smbd_trace)
-		smbd_log("srvsvc: share list (level %u, %d shares)", req->InfoStruct.Level, n);
+		smbd_log("srvsvc: share list (level %u, %d shares)", (unsigned)req->InfoStruct.Level, n);
 	return 0;
 }
 

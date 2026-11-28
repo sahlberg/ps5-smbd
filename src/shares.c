@@ -18,7 +18,8 @@
 #include "smbd.h"
 
 #if defined(_EE)
-/* The PS2: each memory card a share named after its device, and no drives to look for */
+/* The PS2: the memory cards, each a share named after its device; ps2_init() adds the USB drives and the
+   hard drive's partitions it finds (shares_add), and there are no drives to look for after that */
 struct share smbd_shares[SMBD_MAX_SHARES] = {{"mc0", "mc0:/"}, {"mc1", "mc1:/"}};
 #else
 #ifdef SMBD_HOST
@@ -57,7 +58,7 @@ static int drive_mounted(const char *root)
 {
 #ifdef _EE
 	(void)root;
-	return 1; /* only the memory cards, whose shares are always there */
+	return 1; /* the shares ps2_init() found, always there */
 #endif
 	struct stat st;
 #ifndef SMBD_HOST
@@ -105,6 +106,17 @@ void shares_refresh(void)
 #endif
 }
 
+void shares_add(const char *name, const char *root)
+{
+	struct share *s;
+
+	if (smbd_share_count >= SMBD_MAX_SHARES)
+		return;
+	s = &smbd_shares[smbd_share_count++];
+	snprintf(s->name, sizeof(s->name), "%s", name);
+	snprintf(s->root, sizeof(s->root), "%s", root);
+}
+
 int share_available(int i)
 {
 	if (i < 0 || i >= smbd_share_count)
@@ -116,8 +128,22 @@ int share_device(int i, unsigned long long *device)
 {
 	struct stat st;
 
-	if (!share_available(i) || stat(smbd_shares[i].root, &st) < 0)
+	if (!share_available(i))
 		return 0;
+	if (stat(smbd_shares[i].root, &st) < 0) {
+#ifdef _EE
+		/* a device's root ("usb0:/") may not stat; one that opens is there */
+		DIR *d = opendir(smbd_shares[i].root);
+
+		if (!d)
+			return 0;
+		closedir(d);
+		*device = 0;
+		return 1;
+#else
+		return 0;
+#endif
+	}
 	*device = (unsigned long long)st.st_dev;
 	return 1;
 }

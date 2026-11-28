@@ -1,6 +1,11 @@
 /* The PS2 (EE) side of the server: the IOP modules, the network up by DHCP, and what the PS2's C library
-   lacks. The memory cards are the shares, named after their devices (\\<ip>\mc0, \mc1); no discovery and
-   no srvsvc. */
+   lacks. The shares are named after their devices: the memory cards (\\<ip>\mc0, \mc1), the USB drives
+   (\usb0, \usb1) and, on a fat PS2, the hard drive: APA as \hdd0 (and \hdd1), its PFS partitions the
+   folders, or FAT/exFAT as \ata0 (and \ata1). The hard drive's shares are there only when the drive is;
+   a slim has none. srvsvc lists them (src/rpc.c); no discovery. */
+
+/* fileXio directly, for what POSIX has no call for: mounting PFS, the drive's devctls, its partition list */
+#define NEWLIB_PORT_AWARE
 
 #include <stdio.h>
 #include <string.h>
@@ -8,6 +13,11 @@
 #include <errno.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <sys/time.h>
+#include <dirent.h>
+#include <fcntl.h>
+#include <malloc.h>
+#include <stdarg.h>
 
 #include <kernel.h>
 #include <debug.h>
@@ -19,6 +29,10 @@
 #include <libmc.h>
 #include <netman.h>
 #include <ps2ip.h>
+#include <ps2sdkapi.h>
+#include <fileXio_rpc.h>
+#include <io_common.h>
+#include <hdd-ioctl.h>
 
 #include "smbd.h"
 #include "sys/statvfs.h"
@@ -30,6 +44,13 @@ IRX(FILEXIO);
 IRX(SIO2MAN);
 IRX(MCMAN);
 IRX(MCSERV);
+IRX(BDM);
+IRX(BDMFS_FATFS);
+IRX(USBD);
+IRX(USBMASS_BD);
+IRX(ATA_BD);
+IRX(PS2HDD);
+IRX(PS2FS);
 #undef IRX
 extern unsigned char DEV9_irx[];
 extern unsigned int size_DEV9_irx;
@@ -38,11 +59,21 @@ extern unsigned int size_NETMAN_irx;
 extern unsigned char SMAP_irx[];
 extern unsigned int size_SMAP_irx;
 
+static int have_ata; /* ata_bd stayed: a fat PS2 */
+
 static void wake(s32 alarm_id, u16 time, void *common)
 {
 	(void)alarm_id;
 	(void)time;
 	iWakeupThread(*(int *)common);
+}
+
+static void sleep_1s(void)
+{
+	int thread = GetThreadId();
+
+	SetAlarm(1000 * 16, wake, &thread);
+	SleepThread();
 }
 
 /* Polls check() once a second for up to 30 seconds. */
@@ -102,6 +133,39 @@ static int static_address(struct ip4_addr *ip, struct ip4_addr *mask, struct ip4
 #endif
 }
 
+/* The shares besides the memory cards: the USB drives always, as one may be plugged in later; the hard
+   drive's only when it is there. BDM mounts a drive's FAT/exFAT from a thread of its own, so ata0: may take
+   a moment after ata_bd. */
+static void add_shares(void)
+{
+	char name[8], root[8];
+
+	shares_add("usb0", "usb0:/");
+	shares_add("usb1", "usb1:/");
+	if (!have_ata)
+		return;
+	for (int unit = 0; unit < 2; unit++) {
+		snprintf(root, sizeof(root), "hdd%d:", unit);
+		if (fileXioDevctl(root, HDIOC_STATUS, NULL, 0, NULL, 0) == 0) { /* APA, formatted and well */
+			snprintf(name, sizeof(name), "hdd%d", unit);
+			snprintf(root, sizeof(root), "hdd%d:/", unit);
+			shares_add(name, root);
+		}
+	}
+	for (int unit = 0; unit < 2; unit++) {
+		int fd = -1;
+
+		snprintf(root, sizeof(root), "ata%d:/", unit);
+		for (int i = 0; i < (unit ? 1 : 3) && (fd = fileXioDopen(root)) < 0; i++)
+			sleep_1s();
+		if (fd >= 0) {
+			fileXioDclose(fd);
+			snprintf(name, sizeof(name), "ata%d", unit);
+			shares_add(name, root);
+		}
+	}
+}
+
 int ps2_init(void)
 {
 	struct ip4_addr ip, mask, gw;
@@ -119,6 +183,7 @@ int ps2_init(void)
 	sbv_patch_enable_lmb();
 
 	init_scr();
+	scr_printf("\n\n\n"); /* below the top of the picture, which a TV cuts off */
 	say("%s\n", "ps2-smbd, libsmb2 " SMBD_VERSION);
 
 	/* ps2sdk's own file and memory card modules: the C library reaches the cards through fileXio */
@@ -130,9 +195,30 @@ int ps2_init(void)
 	if (mcInit(MC_TYPE_XMC) < 0)
 		say("%s\n", "memory cards: mcInit failed");
 
+	/* FAT and exFAT drives through the block device manager: the USB drives as usb0: and usb1:, numbered in
+	   the order they are found rather than by port */
+	SifExecModuleBuffer(BDM_irx, size_BDM_irx, 0, NULL, NULL);
+	SifExecModuleBuffer(BDMFS_FATFS_irx, size_BDMFS_FATFS_irx, 0, NULL, NULL);
+	SifExecModuleBuffer(USBD_irx, size_USBD_irx, 0, NULL, NULL);
+	SifExecModuleBuffer(USBMASS_BD_irx, size_USBMASS_BD_irx, 0, NULL, NULL);
+
 	SifExecModuleBuffer(DEV9_irx, size_DEV9_irx, 0, NULL, NULL);
 	SifExecModuleBuffer(NETMAN_irx, size_NETMAN_irx, 0, NULL, NULL);
 	SifExecModuleBuffer(SMAP_irx, size_SMAP_irx, 0, NULL, NULL);
+	/* a fat PS2's hard drive, on DEV9 too: FAT/exFAT as ata0: and ata1: (ata_bd, through BDM), APA as hdd0:
+	   and hdd1: (ps2hdd, on ata_bd's ATA driver) with each PFS partition mounted as pfs0:..pfs3: (ps2fs).
+	   On a slim, which has no ATA, ata_bd does not stay and ps2hdd, missing its ATA driver, does not load. */
+	{
+		static char hdd_args[] = "-o\0" "8\0" "-n\0" "20";
+		static char pfs_args[] = "-m\0" "4\0" "-o\0" "12\0" "-n\0" "40";
+		int ret = -1;
+
+		if (SifExecModuleBuffer(ATA_BD_irx, size_ATA_BD_irx, 0, NULL, &ret) >= 0 && ret >= 0) {
+			have_ata = 1;
+			if (SifExecModuleBuffer(PS2HDD_irx, size_PS2HDD_irx, sizeof(hdd_args), hdd_args, &ret) >= 0 && ret >= 0)
+				SifExecModuleBuffer(PS2FS_irx, size_PS2FS_irx, sizeof(pfs_args), pfs_args, &ret);
+		}
+	}
 	NetManInit();
 
 	ip4_addr_set_zero(&ip);
@@ -161,8 +247,15 @@ int ps2_init(void)
 		struct ip4_addr *a = (struct ip4_addr *)&info.ipaddr;
 		char ip[16];
 
+		char list[160] = "";
+		size_t used = 0;
+
+		add_shares();
 		snprintf(ip, sizeof(ip), "%d.%d.%d.%d", ip4_addr1(a), ip4_addr2(a), ip4_addr3(a), ip4_addr4(a));
-		say("serving \\\\%s\\mc0 and \\mc1, login " SMBD_USER " / " SMBD_PASSWORD "\n", ip);
+		for (int i = 0; i < smbd_share_count && used < sizeof(list); i++)
+			used += (size_t)snprintf(list + used, sizeof(list) - used, " \\\\%s\\%s", ip, smbd_shares[i].name);
+		say("serving%s\n", list);
+		say("%s\n", "login " SMBD_USER " / " SMBD_PASSWORD);
 	}
 #ifdef SMBD_PS2_SELFTEST
 	{
@@ -294,6 +387,371 @@ void ps2_selftest(void)
 }
 #endif
 
+/* ---- the APA hard drive: hdd0:/PART/x is x on the PFS partition PART -------------------------------------
+
+   The hdd0 share's folders are the drive's PFS partitions. PFS needs a partition mounted (pfsN:) before its
+   files can be reached, so the server's paths, "hdd0:/PART/x", are turned into "pfsN:/x" here, PART mounted
+   on first use on one of PFS_SLOTS mount points, the least recently used one given up when all are taken
+   (and not in use: ps2fs refuses to unmount a partition with open files). The partitions themselves are
+   folders that cannot be made, removed or renamed from here. Every C library call the server makes with a
+   path comes through here (Makefile: -Wl,--wrap=...). */
+
+#define FS_TYPE_PFS 0x0100
+#define PFS_SLOTS 4
+
+enum { HDD_NO = -1, HDD_FAILED = -2, HDD_PATH = 0, HDD_ROOT = 1, HDD_PARTITION = 2 };
+
+static struct {
+	char part[48]; /* "hdd0:PART", "" when the slot is free */
+	unsigned int used;
+} pfs_slots[PFS_SLOTS];
+static unsigned int pfs_clock;
+
+static int pfs_mount(const char *part)
+{
+	char mp[8];
+	int slot = -1;
+
+	for (int i = 0; i < PFS_SLOTS; i++) {
+		if (!strcmp(pfs_slots[i].part, part)) {
+			pfs_slots[i].used = ++pfs_clock;
+			return i;
+		}
+	}
+	for (int i = 0; i < PFS_SLOTS && slot < 0; i++) {
+		if (!pfs_slots[i].part[0])
+			slot = i;
+	}
+	while (slot < 0) {
+		int oldest = -1;
+
+		for (int i = 0; i < PFS_SLOTS; i++) {
+			if (pfs_slots[i].part[0] && pfs_slots[i].used != 0 &&
+			    (oldest < 0 || pfs_slots[i].used < pfs_slots[oldest].used))
+				oldest = i;
+		}
+		if (oldest < 0) {
+			/* all in use: let them be tried again next time */
+			for (int i = 0; i < PFS_SLOTS; i++)
+				pfs_slots[i].used = pfs_slots[i].used ? pfs_slots[i].used : 1;
+			errno = EBUSY;
+			return -1;
+		}
+		snprintf(mp, sizeof(mp), "pfs%d:", oldest);
+		if (fileXioUmount(mp) >= 0) {
+			pfs_slots[oldest].part[0] = 0;
+			slot = oldest;
+		} else {
+			pfs_slots[oldest].used = 0; /* busy: skip it this time round */
+		}
+	}
+	for (int i = 0; i < PFS_SLOTS; i++)
+		pfs_slots[i].used = pfs_slots[i].used ? pfs_slots[i].used : 1;
+	snprintf(mp, sizeof(mp), "pfs%d:", slot);
+	if (fileXioMount(mp, part, FIO_MT_RDWR) < 0) {
+		errno = ENOENT;
+		return -1;
+	}
+	snprintf(pfs_slots[slot].part, sizeof(pfs_slots[slot].part), "%s", part);
+	pfs_slots[slot].used = ++pfs_clock;
+	return slot;
+}
+
+/* What a path is: not on the hard drive (HDD_NO), the share's root (HDD_ROOT), a partition (HDD_PARTITION,
+   *part "hdd0:PART"), or a path in one (HDD_PATH: mounted, *out "pfsN:/x"; also a partition when mount is
+   set). HDD_FAILED with errno set when the partition cannot be mounted. */
+static int hdd_path(const char *path, char *out, size_t size, char *part, size_t part_size, int mount)
+{
+	const char *name, *rest;
+	size_t len;
+	int slot;
+
+	if (strncmp(path, "hdd", 3) != 0 || (path[3] != '0' && path[3] != '1') || path[4] != ':')
+		return HDD_NO;
+	for (name = path + 5; *name == '/'; name++)
+		;
+	if (!*name)
+		return HDD_ROOT;
+	rest = strchr(name, '/');
+	len = rest ? (size_t)(rest - name) : strlen(name);
+	for (rest = name + len; *rest == '/'; rest++)
+		;
+	if ((size_t)snprintf(part, part_size, "hdd%c:%.*s", path[3], (int)len, name) >= part_size) {
+		errno = ENAMETOOLONG;
+		return HDD_FAILED;
+	}
+	if (!*rest && !mount)
+		return HDD_PARTITION;
+	if ((slot = pfs_mount(part)) < 0)
+		return HDD_FAILED;
+	if ((size_t)snprintf(out, size, "pfs%d:/%s", slot, rest) >= size) {
+		errno = ENAMETOOLONG;
+		return HDD_FAILED;
+	}
+	return HDD_PATH;
+}
+
+/* the PS2's clock times: sec, min, hour, day, month, year (little endian) after a byte, in Japan's time */
+static time_t ps2_time(const unsigned char *t)
+{
+	int year = t[6] | t[7] << 8, month = t[5], day = t[4];
+	long days;
+
+	if (year < 1970 || month < 1 || month > 12 || day < 1)
+		return 0;
+	year -= month <= 2;
+	days = 365L * year + year / 4 - year / 100 + year / 400 + (153 * (month + (month > 2 ? -3 : 9)) + 2) / 5 +
+	       day - 1 - 719468;
+	return (time_t)(days * 86400 + t[3] * 3600 + t[2] * 60 + t[1] - 9 * 3600);
+}
+
+static int hdd_stat_root(const char *path, struct stat *st)
+{
+	char dev[6];
+
+	snprintf(dev, sizeof(dev), "%.5s", path);
+	if (fileXioDevctl(dev, HDIOC_STATUS, NULL, 0, NULL, 0) != 0) {
+		errno = ENOENT;
+		return -1;
+	}
+	memset(st, 0, sizeof(*st));
+	st->st_mode = S_IFDIR | 0777;
+	return 0;
+}
+
+/* a partition: a folder, when it is PFS; no need to mount it to say so */
+static int hdd_stat_partition(const char *part, struct stat *st)
+{
+	static iox_stat_t ist __attribute__((aligned(64)));
+
+	if (fileXioGetStat(part, &ist) < 0 || ist.mode != FS_TYPE_PFS || (ist.attr & 1)) {
+		errno = ENOENT;
+		return -1;
+	}
+	memset(st, 0, sizeof(*st));
+	st->st_mode = S_IFDIR | 0777;
+	st->st_ctime = ps2_time(ist.ctime);
+	st->st_mtime = st->st_atime = ps2_time(ist.mtime) ? ps2_time(ist.mtime) : st->st_ctime;
+	return 0;
+}
+
+/* The root's listing: the drive's PFS partitions, main ones only (not their sub-partitions). */
+struct hdd_dir {
+	iox_dirent_t entry; /* first: fileXio wants it aligned */
+	struct dirent out;
+	int fd;
+};
+static struct hdd_dir *hdd_dirs[4];
+
+static DIR *hdd_opendir(const char *path)
+{
+	struct hdd_dir *d;
+	char dev[6];
+	unsigned i;
+
+	for (i = 0; i < 4 && hdd_dirs[i]; i++)
+		;
+	if (i == 4) {
+		errno = EMFILE;
+		return NULL;
+	}
+	if (!(d = memalign(64, sizeof(*d)))) {
+		errno = ENOMEM;
+		return NULL;
+	}
+	memset(d, 0, sizeof(*d));
+	snprintf(dev, sizeof(dev), "%.5s", path);
+	if ((d->fd = fileXioDopen(dev)) < 0) {
+		free(d);
+		errno = ENOENT;
+		return NULL;
+	}
+	hdd_dirs[i] = d;
+	return (DIR *)d;
+}
+
+static int hdd_dir_index(DIR *dir)
+{
+	for (int i = 0; i < 4; i++) {
+		if (hdd_dirs[i] && (DIR *)hdd_dirs[i] == dir)
+			return i;
+	}
+	return -1;
+}
+
+DIR *__real_opendir(const char *path);
+DIR *__wrap_opendir(const char *path)
+{
+	char out[1100], part[48];
+
+	switch (hdd_path(path, out, sizeof(out), part, sizeof(part), 1)) {
+	case HDD_ROOT: return hdd_opendir(path);
+	case HDD_PATH: return __real_opendir(out);
+	case HDD_FAILED: return NULL;
+	default: return __real_opendir(path);
+	}
+}
+
+struct dirent *__real_readdir(DIR *dir);
+struct dirent *__wrap_readdir(DIR *dir)
+{
+	int i = hdd_dir_index(dir);
+	struct hdd_dir *d;
+
+	if (i < 0)
+		return __real_readdir(dir);
+	d = hdd_dirs[i];
+	while (fileXioDread(d->fd, &d->entry) > 0) {
+		if (d->entry.stat.mode != FS_TYPE_PFS || (d->entry.stat.attr & 1))
+			continue;
+		snprintf(d->out.d_name, sizeof(d->out.d_name), "%s", d->entry.name);
+		d->out.d_type = DT_DIR;
+		return &d->out;
+	}
+	return NULL;
+}
+
+int __real_closedir(DIR *dir);
+int __wrap_closedir(DIR *dir)
+{
+	int i = hdd_dir_index(dir);
+
+	if (i < 0)
+		return __real_closedir(dir);
+	fileXioDclose(hdd_dirs[i]->fd);
+	free(hdd_dirs[i]);
+	hdd_dirs[i] = NULL;
+	return 0;
+}
+
+int __real_open(const char *path, int flags, ...);
+int __wrap_open(const char *path, int flags, ...)
+{
+	char out[1100], part[48];
+	va_list ap;
+	int mode;
+
+	va_start(ap, flags);
+	mode = va_arg(ap, int);
+	va_end(ap);
+	switch (hdd_path(path, out, sizeof(out), part, sizeof(part), 0)) {
+	case HDD_ROOT:
+	case HDD_PARTITION: errno = EISDIR; return -1;
+	case HDD_PATH: return __real_open(out, flags, mode);
+	case HDD_FAILED: return -1;
+	default: return __real_open(path, flags, mode);
+	}
+}
+
+/* a path for a call that changes something: not the root or a partition itself */
+static int hdd_changing(const char **path, char *out, size_t size)
+{
+	char part[48];
+
+	switch (hdd_path(*path, out, size, part, sizeof(part), 0)) {
+	case HDD_ROOT:
+	case HDD_PARTITION: errno = EACCES; return -1;
+	case HDD_PATH: *path = out; return 0;
+	case HDD_FAILED: return -1;
+	default: return 0;
+	}
+}
+
+int __real_mkdir(const char *path, mode_t mode);
+int __wrap_mkdir(const char *path, mode_t mode)
+{
+	char out[1100];
+
+	return hdd_changing(&path, out, sizeof(out)) < 0 ? -1 : __real_mkdir(path, mode);
+}
+
+int __real_chmod(const char *path, mode_t mode);
+int __wrap_chmod(const char *path, mode_t mode)
+{
+	char out[1100];
+
+	return hdd_changing(&path, out, sizeof(out)) < 0 ? -1 : __real_chmod(path, mode);
+}
+
+int __real_utimes(const char *path, const struct timeval tv[2]);
+int __wrap_utimes(const char *path, const struct timeval tv[2])
+{
+	char out[1100];
+
+	return hdd_changing(&path, out, sizeof(out)) < 0 ? -1 : __real_utimes(path, tv);
+}
+
+/* stat() and lstat(): the root and the partitions answered here */
+static int hdd_stat(const char **path, char *out, size_t size, struct stat *st)
+{
+	char part[48];
+
+	switch (hdd_path(*path, out, size, part, sizeof(part), 0)) {
+	case HDD_ROOT: return hdd_stat_root(*path, st);
+	case HDD_PARTITION: return hdd_stat_partition(part, st);
+	case HDD_PATH: *path = out; return 1;
+	case HDD_FAILED: return -1;
+	default: return 1;
+	}
+}
+
+int __real_lstat(const char *path, struct stat *st);
+int __wrap_lstat(const char *path, struct stat *st)
+{
+	char out[1100];
+	int r = hdd_stat(&path, out, sizeof(out), st);
+
+	return r <= 0 ? r : __real_lstat(path, st);
+}
+
+/* PFS free space; the partition's size from the drive (its sub-partitions too) */
+static int pfs_statvfs(const char *part, int slot, struct statvfs *buf)
+{
+	static iox_stat_t ist __attribute__((aligned(64)));
+	char mp[8];
+	long zone, free_zones;
+	unsigned long long sectors = 0;
+	int fd;
+
+	snprintf(mp, sizeof(mp), "pfs%d:", slot);
+	zone = fileXioDevctl(mp, PDIOC_ZONESZ, NULL, 0, NULL, 0);
+	free_zones = fileXioDevctl(mp, PDIOC_ZONEFREE, NULL, 0, NULL, 0);
+	if (zone <= 0 || free_zones < 0)
+		return -1;
+	if (fileXioGetStat(part, &ist) >= 0 && (fd = fileXioOpen(part, O_RDONLY)) >= 0) {
+		for (unsigned int i = 0; i <= ist.private_0; i++) {
+			int n = fileXioIoctl2(fd, HIOCGETSIZE, &i, 4, NULL, 0);
+
+			sectors += n > 0 ? (unsigned)n : 0;
+		}
+		fileXioClose(fd);
+	}
+	buf->f_bsize = buf->f_frsize = (unsigned long)zone;
+	buf->f_bfree = buf->f_bavail = (unsigned long)free_zones;
+	buf->f_blocks = (unsigned long)(sectors * 512 / (unsigned long)zone);
+	if (buf->f_blocks < buf->f_bfree)
+		buf->f_blocks = buf->f_bfree;
+	return 0;
+}
+
+/* the whole drive, for its root */
+static int hdd_statvfs_root(const char *path, struct statvfs *buf)
+{
+	char dev[6];
+	int total;
+	unsigned int free_sectors = 0;
+
+	snprintf(dev, sizeof(dev), "%.5s", path);
+	total = fileXioDevctl(dev, HDIOC_TOTALSECTOR, NULL, 0, NULL, 0);
+	if (total <= 0)
+		return -1;
+	fileXioDevctl(dev, HDIOC_FREESECTOR, NULL, 0, &free_sectors, sizeof(free_sectors));
+	buf->f_bsize = buf->f_frsize = 4096;
+	buf->f_blocks = (unsigned)total / 8;
+	buf->f_bfree = buf->f_bavail = free_sectors / 8;
+	return 0;
+}
+
 /* ---- what the C library lacks --------------------------------------------------------------------------- */
 
 /* "mc0:/a/b" -> port 0 and "/a/b"; -1 for a path not on a memory card */
@@ -337,6 +795,10 @@ int __real_unlink(const char *path);
 int __wrap_unlink(const char *path)
 {
 	const char *rest;
+	char out[1100];
+
+	if (hdd_changing(&path, out, sizeof(out)) < 0)
+		return -1;
 
 	return mc_path(path, &rest) < 0 ? __real_unlink(path) : mc_delete(path);
 }
@@ -345,6 +807,10 @@ int __real_rmdir(const char *path);
 int __wrap_rmdir(const char *path)
 {
 	const char *rest;
+	char out[1100];
+
+	if (hdd_changing(&path, out, sizeof(out)) < 0)
+		return -1;
 
 	return mc_path(path, &rest) < 0 ? __real_rmdir(path) : mc_delete(path);
 }
@@ -354,8 +820,26 @@ int __real_rename(const char *from, const char *to);
 int __wrap_rename(const char *from, const char *to)
 {
 	const char *rest_from, *rest_to, *slash_from, *slash_to;
-	int port = mc_path(from, &rest_from), ret;
+	char part_from[48], part_to[48], out_from[1100], out_to[1100];
+	int port, ret;
+	int hdd_from = hdd_path(from, out_from, sizeof(out_from), part_from, sizeof(part_from), 0);
+	int hdd_to = hdd_path(to, out_to, sizeof(out_to), part_to, sizeof(part_to), 0);
 
+	if (hdd_from == HDD_FAILED || hdd_to == HDD_FAILED)
+		return -1;
+	if (hdd_from != HDD_NO || hdd_to != HDD_NO) {
+		/* within one partition only; hdd_path() mounted it for both */
+		if (hdd_from != HDD_PATH || hdd_to != HDD_PATH) {
+			errno = hdd_from == HDD_PATH || hdd_to == HDD_PATH ? EXDEV : EACCES;
+			return -1;
+		}
+		if (strcmp(part_from, part_to) != 0) {
+			errno = EXDEV;
+			return -1;
+		}
+		return __real_rename(out_from, out_to);
+	}
+	port = mc_path(from, &rest_from);
 	if (port < 0)
 		return __real_rename(from, to);
 	if (mc_path(to, &rest_to) != port) {
@@ -383,7 +867,12 @@ int __wrap_rename(const char *from, const char *to)
 int __real_stat(const char *path, struct stat *st);
 int __wrap_stat(const char *path, struct stat *st)
 {
-	int r = __real_stat(path, st);
+	char out[1100];
+	int r = hdd_stat(&path, out, sizeof(out), st);
+
+	if (r <= 0)
+		return r;
+	r = __real_stat(path, st);
 
 	if (r == 0 && (st->st_mode & S_IFMT) == 0) {
 		errno = ENOENT;
@@ -392,26 +881,34 @@ int __wrap_stat(const char *path, struct stat *st)
 	return r;
 }
 
+/* lseek64: the C library's lseek() is 32 bits wide, and an ISO on a USB drive is often larger */
 ssize_t pread(int fd, void *buf, size_t count, off_t offset)
 {
-	if (lseek(fd, offset, SEEK_SET) < 0)
+	if (lseek64(fd, offset, SEEK_SET) < 0)
 		return -1;
 	return read(fd, buf, count);
 }
 
 ssize_t pwrite(int fd, const void *buf, size_t count, off_t offset)
 {
-	if (lseek(fd, offset, SEEK_SET) < 0)
+	if (lseek64(fd, offset, SEEK_SET) < 0)
 		return -1;
 	return write(fd, buf, count);
 }
 
-/* A memory card's free space, in its 1 KiB clusters. The size is taken to be that of a standard 8 MB card. */
+/* A memory card's (or a PFS partition's, or the hard drive's) free space, in its 1 KiB clusters. The size is taken to be that of a standard 8 MB card. */
 int statvfs(const char *path, struct statvfs *buf)
 {
 	int type, free_clusters, format, ret;
 	int port;
+	char out[1100], part[48];
 
+	switch (hdd_path(path, out, sizeof(out), part, sizeof(part), 1)) {
+	case HDD_ROOT: return hdd_statvfs_root(path, buf);
+	case HDD_PATH: return pfs_statvfs(part, out[3] - '0', buf);
+	case HDD_FAILED: return -1;
+	default: break;
+	}
 	if (strncmp(path, "mc0:", 4) == 0)
 		port = 0;
 	else if (strncmp(path, "mc1:", 4) == 0)
@@ -429,7 +926,7 @@ int statvfs(const char *path, struct statvfs *buf)
 	return 0;
 }
 
-/* ---- no discovery and no srvsvc on the PS2 -------------------------------------------------------------- */
+/* ---- no discovery on the PS2 ---------------------------------------------------------------------------- */
 
 char smbd_name[16] = "PS2";
 
@@ -450,42 +947,4 @@ void names_start(void)
 
 void wsd_start(void)
 {
-}
-
-int rpc_init(void)
-{
-	return -1;
-}
-
-int rpc_is_pipe(const char *name)
-{
-	(void)name;
-	return 0;
-}
-
-void *rpc_pipe_open(void)
-{
-	return NULL;
-}
-
-void rpc_pipe_close(void *pipe)
-{
-	(void)pipe;
-}
-
-int rpc_pipe_write(void *pipe, const uint8_t *buf, size_t len)
-{
-	(void)pipe;
-	(void)buf;
-	(void)len;
-	return -1;
-}
-
-size_t rpc_pipe_read(void *pipe, uint8_t *buf, size_t max, int *more)
-{
-	(void)pipe;
-	(void)buf;
-	(void)max;
-	*more = 0;
-	return 0;
 }
