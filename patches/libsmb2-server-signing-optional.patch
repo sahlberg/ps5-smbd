@@ -1,0 +1,93 @@
+libsmb2's server required signing for every SMB 2.1 and 3.1.1 session with a password, whatever the client
+asked for, and did not sign the response to a signed request in a session that was not signed (smbclient,
+which signs its tree connect, then failed with ACCESS_DENIED). Now signing is enabled but required only when
+the client requires it (MS-SMB2 3.3.5.5.3); with 3.1.1 the final session setup response is signed in any
+case; and a signed request is verified and gets a signed response in any session (3.3.5.2.4, 3.3.4.1.1).
+Signing a large READ reply costs the PS2's EE close to a second per megabyte.
+
+diff -ru a/include/libsmb2-private.h b/include/libsmb2-private.h
+--- a/include/libsmb2-private.h
++++ b/include/libsmb2-private.h
+@@ -238,6 +238,8 @@
+         /* SMB3 encryption keys derived; sealed clients refuse plaintext from here on */
+         uint8_t enc_keys_ready:1;
+         uint8_t signing_key[SMB2_KEY_SIZE];
++        /* server: the request being answered was signed, so is the reply */
++        int request_signed;
+         uint8_t application_key[SMB2_KEY_SIZE];
+         uint8_t serverin_key[SMB2_KEY_SIZE];
+         uint8_t serverout_key[SMB2_KEY_SIZE];
+diff -ru a/lib/libsmb2.c b/lib/libsmb2.c
+--- a/lib/libsmb2.c
++++ b/lib/libsmb2.c
+@@ -5307,6 +5307,12 @@
+                         pdu->header.status = SMB2_STATUS_MORE_PROCESSING_REQUIRED;
+                 }
+                 else {
++                        /* SMB 3.1.1: the final response is signed, signed
++                         * session or not (MS-SMB2 3.3.5.5.3) */
++                        if (smb2->dialect >= SMB2_VERSION_0311 &&
++                            have_valid_session_key && smb2->session_key_size) {
++                                pdu->must_sign = 1;
++                        }
+                         if (server->handlers && server->handlers->session_established) {
+                                 ret = server->handlers->session_established(server, smb2);
+                                 if (ret) {
+@@ -5478,19 +5484,12 @@
+                         will_sign = 1;
+                 }
+ 
+-                if (!server->allow_anonymous ||
+-                                (smb2->password && smb2->password[0])) {
+-                        if (smb2->dialect == SMB2_VERSION_0210) {
+-                                /* smb2.1 requires signing if enabled on both sides
+-                                 * regardless of what the flags say */
+-                                will_sign = 1;
+-                        }
+-                        if (smb2->dialect >= SMB2_VERSION_0311) {
+-                                /* smb3.1.1 requires signing if enabled on both sides
+-                                 * regardless of what the flags say */
+-                                will_sign = 1;
+-                        }
+-                }
++                /* Signing is enabled here, not required: the session is
++                 * signed when the client requires it. Neither SMB 2.1 nor
++                 * 3.1.1 makes it required otherwise (MS-SMB2 3.3.5.5.3);
++                 * 3.1.1 only has the final session setup response signed,
++                 * and a signed request gets a signed response whatever the
++                 * session (3.3.4.1.1, smb2_queue_pdu()). */
+ 
+                 if (smb2->seal) {
+                         smb2->sign = 0;
+diff -ru a/lib/pdu.c b/lib/pdu.c
+--- a/lib/pdu.c
++++ b/lib/pdu.c
+@@ -754,6 +754,7 @@
+                 }
+ 
+                 if (!p->never_sign && (smb2->sign || p->must_sign ||
++                    (smb2_is_server(smb2) && smb2->request_signed) ||
+                     (p->header.command == SMB2_TREE_CONNECT && smb2->dialect == SMB2_VERSION_0311 && !smb2->seal))) {
+                         if (smb2_pdu_add_signature(smb2, p) < 0) {
+                                 smb2_set_error(smb2, "Failure to add "
+diff -ru a/lib/socket.c b/lib/socket.c
+--- a/lib/socket.c
++++ b/lib/socket.c
+@@ -1084,7 +1084,16 @@
+          * and never executes it, so there is no key to check it with and
+          * nothing to protect.
+          */
+-        if (smb2->sign &&
++        /* A server verifies a signed request (and signs its reply) also
++         * when the session is not signed (MS-SMB2 3.3.5.2.4, 3.3.4.1.1). */
++        smb2->request_signed = smb2_is_server(smb2) &&
++                (smb2->hdr.flags & SMB2_FLAGS_SIGNED) &&
++                smb2->session_key_size &&
++                (smb2->hdr.command != SMB2_NEGOTIATE) &&
++                (smb2->hdr.command != SMB2_SESSION_SETUP) &&
++                smb2->hdr.session_id == smb2->session_id &&
++                !smb2->enc;
++        if ((smb2->sign || smb2->request_signed) &&
+             (smb2->hdr.command != SMB2_NEGOTIATE) &&
+             (smb2->hdr.command != SMB2_SESSION_SETUP) &&
+             !(smb2_is_server(smb2) && smb2->hdr.session_id != smb2->session_id) &&
