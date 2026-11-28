@@ -166,11 +166,13 @@ static void add_shares(void)
 	}
 }
 
+int ps2ip_set_safe_mtu(const char *ifname); /* in our libps2ip (src/ps2ip_mtu.c) */
+
 int ps2_init(void)
 {
 	struct ip4_addr ip, mask, gw;
 	t_ip_info info;
-	int fixed;
+	int fixed, mtu;
 
 	sceSifInitRpc(0);
 	while (!SifIopReset("", 0))
@@ -242,6 +244,8 @@ int ps2_init(void)
 			return -1;
 		}
 	}
+	/* frames short of a cache line the IOP's DMA must not share (src/ps2ip_mtu.c, ps2sdk issue #980) */
+	mtu = ps2ip_set_safe_mtu("sm0");
 	ps2ip_getconfig("sm0", &info);
 	{
 		struct ip4_addr *a = (struct ip4_addr *)&info.ipaddr;
@@ -255,6 +259,12 @@ int ps2_init(void)
 		for (int i = 0; i < smbd_share_count && used < sizeof(list); i++)
 			used += (size_t)snprintf(list + used, sizeof(list) - used, " \\\\%s\\%s", ip, smbd_shares[i].name);
 		say("serving%s\n", list);
+		if (mtu > 0 && mtu < 1500) {
+			char line[48];
+
+			snprintf(line, sizeof(line), "MTU %d (TCP MSS %d)", mtu, mtu - 40);
+			say("%s\n", line);
+		}
 		say("%s\n", "login " SMBD_USER " / " SMBD_PASSWORD);
 	}
 #ifdef SMBD_PS2_SELFTEST
@@ -963,6 +973,55 @@ int statvfs(const char *path, struct statvfs *buf)
 	buf->f_bfree = buf->f_bavail = (unsigned long)free_clusters;
 	return 0;
 }
+
+/* The largest block the heap can give now, in KiB: a trace build logs it as connections come and go, to
+   see memory leaked or broken up. Halving down from 32 MiB, then up again in 4 KiB steps. */
+unsigned long ps2_heap_largest_kb(void)
+{
+	size_t lo = 0, hi = 32u << 20;
+
+	while (hi - lo > 4096) {
+		size_t mid = lo + (hi - lo) / 2;
+		void *p = malloc(mid);
+
+		if (p) {
+			free(p);
+			lo = mid;
+		} else {
+			hi = mid;
+		}
+	}
+	return (unsigned long)(lo >> 10);
+}
+
+#ifdef SMBD_PS2_LOGHOST
+/* The log, which on a PS2 has nowhere to go, to a computer: make ps2 PS2_LOGHOST=a.b.c.d (PS2_TRACE=1 to
+   log every request too) and read it there with, for example, nc -klu 5140. A line a datagram, the
+   milliseconds since start first. */
+void ps2_log_udp(const char *line)
+{
+	static int fd = -1;
+	static struct sockaddr_in to;
+	char buf[600];
+	int n;
+
+	if (fd < 0) {
+		if ((fd = socket(AF_INET, SOCK_DGRAM, 0)) < 0)
+			return;
+		memset(&to, 0, sizeof(to));
+		to.sin_family = AF_INET;
+		to.sin_port = htons(5140);
+		{
+			struct ip4_addr host;
+
+			dotted(SMBD_PS2_LOGHOST, &host);
+			to.sin_addr.s_addr = host.addr;
+		}
+	}
+	n = snprintf(buf, sizeof(buf), "%lu %s\n", (unsigned long)clock() * 1000 / CLOCKS_PER_SEC, line);
+	sendto(fd, buf, (size_t)(n < (int)sizeof(buf) ? n : (int)sizeof(buf) - 1), 0, (struct sockaddr *)&to, sizeof(to));
+}
+#endif
 
 /* ---- no discovery on the PS2 ---------------------------------------------------------------------------- */
 

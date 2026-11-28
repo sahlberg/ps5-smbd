@@ -5,7 +5,8 @@
 # the ones still closing counted. A sixth gets no answer, and lwIP frees a slot for a new one by killing
 # an established connection (a mount's). This one has PS2IP_TCP_PCBS of them (MEMP_NUM_NETCONN follows:
 # TCP + UDP sockets, under FD_SETSIZE). The sources are ps2sdk's commit the ps2dev/ps2dev image was built
-# from (its headers are the image's) and the lwIP release that commit pins, each by sha256.
+# from (its headers are the image's) and the lwIP release that commit pins, each by sha256, with
+# patches/ps2sdk-*.patch applied (MEM_ALIGNMENT 64: received frames were corrupted now and then).
 set -euo pipefail
 
 PS2SDK_COMMIT=e228ff7b61a12ad1192a49338754534362a26e58  # master, 2026-07-26: the ps2dev/ps2dev image of 2026-08-02
@@ -40,6 +41,10 @@ sdk="$build/ps2sdk-$PS2SDK_COMMIT"
 mkdir -p "$sdk/common/external_deps"
 tar -xzf "$src/lwip-$LWIP_TAG.tar.gz" -C "$sdk/common/external_deps"
 mv "$sdk/common/external_deps/lwip-$LWIP_TAG" "$sdk/common/external_deps/lwip"
+# fixes to ps2sdk's sources (patches/ps2sdk-*.patch): receive buffers on the EE's cache lines
+for patch in "$root"/patches/ps2sdk-*.patch; do
+  [[ -f "$patch" ]] && patch -s -p1 -d "$sdk" < "$patch"
+done
 
 # EE_CFLAGS from the environment: ps2sdk's Makefile adds its own to it (tcpip.h has MEMP_NUM_* under #ifndef)
 EE_CFLAGS="-DMEMP_NUM_TCP_PCB=$PS2IP_TCP_PCBS" make -C "$sdk/ee/network/tcpip" PS2SDKSRC="$sdk" >/dev/null
@@ -47,4 +52,13 @@ lib="$(find "$sdk/ee/network/tcpip" -name libps2ip.a | head -1)"
 [[ -n "$lib" ]] || { echo "libps2ip.a not built" >&2; exit 1; }
 mkdir -p "$(dirname "$out")"
 cp "$lib" "$out"
+# src/ps2ip_mtu.c reaches into lwIP's structures: built with lwIP's own headers and the flags the library
+# was built with (ps2sdk's public tcpip.h lays struct netif out differently), and kept in the library
+lwip="$sdk/common/external_deps/lwip"
+mips64r5900el-ps2-elf-gcc -D_EE -O2 -G0 -Wall -DLWIP_NOASSERT -DLWIP_COMPAT_MUTEX -DLWIP_COMPAT_MUTEX_ALLOWED \
+  -DPS2IP_DHCP -DLWIP_DHCP -DPS2IP_DNS -DMEMP_NUM_TCP_PCB="$PS2IP_TCP_PCBS" \
+  -I"$sdk/ee/network/tcpip/src/include" -I"$lwip/src/include" -I"$lwip/src/include/ipv4" \
+  -I"$PS2SDK/ee/include" -I"$PS2SDK/common/include" \
+  -c "$root/src/ps2ip_mtu.c" -o "$build/ps2ip_mtu.o"
+mips64r5900el-ps2-elf-ar rs "$out" "$build/ps2ip_mtu.o" 2>/dev/null
 echo "libps2ip ${PS2SDK_COMMIT:0:8} (lwIP $LWIP_TAG) with $PS2IP_TCP_PCBS TCP connections in $out"

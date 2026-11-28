@@ -47,6 +47,9 @@ void smbd_log(const char *fmt, ...)
 		fprintf(g_trace_log, "%ld %s\n", (long)time(NULL), line);
 		fflush(g_trace_log);
 	}
+#ifdef SMBD_PS2_LOGHOST
+	ps2_log_udp(line);
+#endif
 }
 
 static void on_error(struct smb2_context *smb2, const char *text)
@@ -93,6 +96,13 @@ static void on_new_client(struct smb2_context *smb2, void *cb_data)
 	smb2_set_version(smb2, SMB2_VERSION_ANY3);
 	smb2_register_error_callback(smb2, on_error);
 	set_socket_buffers(smb2_get_fd(smb2));
+	if (smbd_trace)
+#ifdef _EE
+		smbd_log("connection %p: socket %d, heap %lu KiB", (void *)smb2, (int)smb2_get_fd(smb2),
+		         ps2_heap_largest_kb());
+#else
+		smbd_log("connection %p: socket %d", (void *)smb2, (int)smb2_get_fd(smb2));
+#endif
 }
 
 #ifndef SMBD_HOST
@@ -233,7 +243,11 @@ int main(void)
 	server.port = SMBD_PORT;
 	/* A known password gives NTLM a session key, so the session can be signed: Windows 11 requires
 	   signing, and refuses guest sessions (docs/decision-log.md D1). */
+#ifdef SMBD_NO_SIGNING
+	server.signing_enabled = 0; /* a test build (make ps2 PS2_NOSIGN=1): nothing checks what arrives */
+#else
 	server.signing_enabled = 1;
+#endif
 	server.allow_anonymous = 0;
 	snprintf(server.hostname, sizeof(server.hostname), "%s", smbd_name);
 	snprintf(server.domain, sizeof(server.domain), "WORKGROUP");

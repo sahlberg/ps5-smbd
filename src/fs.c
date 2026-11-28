@@ -133,6 +133,13 @@ static int destruction(struct smb2_server *srvr, struct smb2_context *smb2)
 	struct conn *c = smb2_get_opaque(smb2);
 
 	(void)srvr;
+	if (smbd_trace)
+#ifdef _EE
+		smbd_log("connection %p gone: %s (heap %lu KiB)", (void *)smb2, smb2_get_error(smb2),
+		         ps2_heap_largest_kb());
+#else
+		smbd_log("connection %p gone: %s", (void *)smb2, smb2_get_error(smb2));
+#endif
 	if (!c)
 		return 0;
 	for (int i = 0; i < MAX_HANDLES; i++) {

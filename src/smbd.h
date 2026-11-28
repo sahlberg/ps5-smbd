@@ -29,6 +29,10 @@ extern struct share smbd_shares[SMBD_MAX_SHARES];
 extern int smbd_share_count;
 void shares_refresh(void);
 void shares_add(const char *name, const char *root); /* the PS2's, at start */
+unsigned long ps2_heap_largest_kb(void); /* the PS2's largest free block (src/ps2.c) */
+#ifdef SMBD_PS2_LOGHOST
+void ps2_log_udp(const char *line); /* the PS2's log to SMBD_PS2_LOGHOST, UDP port 5140 (src/ps2.c) */
+#endif
 int share_available(int index);
 /* 1 and the device a share's folder is on, or 0 when the share is not there now (a device may be 0) */
 int share_device(int index, unsigned long long *device);

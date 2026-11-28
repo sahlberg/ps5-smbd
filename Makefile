@@ -47,14 +47,19 @@ PS2_IRX  := build/ps2/dev9_irx.c build/ps2/netman_irx.c build/ps2/smap_irx.c bui
 # PS2_CFLAGS=-DSMBD_PS2_TRACE traces every request to the console, -DSMBD_PS2_SELFTEST tests the card paths
 PS2_NETMASK ?= 255.255.255.0
 PS2_NET  := $(if $(PS2_IP),-DSMBD_PS2_IP='"$(PS2_IP)"' -DSMBD_PS2_GW='"$(PS2_GW)"' -DSMBD_PS2_NETMASK='"$(PS2_NETMASK)"')
+# the log to a computer (UDP port 5140): make ps2 PS2_LOGHOST=192.168.1.10 [PS2_TRACE=1: every request too]
+PS2_NET  += $(if $(PS2_LOGHOST),-DSMBD_PS2_LOGHOST='"$(PS2_LOGHOST)"') $(if $(PS2_TRACE),-DSMBD_PS2_TRACE)
+# a test build without SMB signing (clients then need SMB 3.0.2 or lower): make ps2 PS2_NOSIGN=1
+PS2_NET  += $(if $(PS2_NOSIGN),-DSMBD_NO_SIGNING)
 
 .deps/ps2/lib/libsmb2.a .deps/ps2/lib/libdcerpc.a:
 	tools/build-libsmb2.sh ps2
 
-# the TCP/IP stack with 32 TCP connections, not ps2sdk's 5 (tools/build-ps2ip.sh)
+# the TCP/IP stack with 32 TCP connections, not ps2sdk's 5, receive buffers on cache lines, and
+# ps2ip_set_safe_mtu() (tools/build-ps2ip.sh, src/ps2ip_mtu.c)
 PS2IP_TCP_PCBS ?= 32
-.deps/ps2/lib/libps2ip.a:
-	PS2IP_TCP_PCBS=$(PS2IP_TCP_PCBS) tools/build-ps2ip.sh
+.deps/ps2/lib/libps2ip.a: tools/build-ps2ip.sh src/ps2ip_mtu.c $(wildcard patches/ps2sdk-*.patch)
+	rm -f $@ && PS2IP_TCP_PCBS=$(PS2IP_TCP_PCBS) tools/build-ps2ip.sh
 
 build/ps2/dev9_irx.c: $(PS2SDK)/iop/irx/ps2dev9.irx
 	mkdir -p build/ps2 && bin2c $< $@ DEV9_irx
@@ -99,7 +104,7 @@ $(PS2_ELF): .deps/ps2/lib/libsmb2.a .deps/ps2/lib/libdcerpc.a .deps/ps2/lib/libp
 DOCKER ?= docker
 ps2-docker:
 	$(DOCKER) run --rm -v "$(CURDIR)":/src:z -w /src ps2dev/ps2dev:latest \
-	  sh -c 'apk add -q bash cmake curl make patch python3 && make ps2 PS2_IP=$(PS2_IP) PS2_GW=$(PS2_GW) PS2_NETMASK=$(PS2_NETMASK) PS2_CFLAGS="$(PS2_CFLAGS)"'
+	  sh -c 'apk add -q bash cmake curl make patch python3 && make ps2 PS2_IP=$(PS2_IP) PS2_GW=$(PS2_GW) PS2_NETMASK=$(PS2_NETMASK) PS2_LOGHOST=$(PS2_LOGHOST) PS2_TRACE=$(PS2_TRACE) PS2_NOSIGN=$(PS2_NOSIGN) PS2_CFLAGS="$(PS2_CFLAGS)"'
 
 deploy: $(ELF)
 	$(PS5_DEPLOY) -h $(PS5_HOST) -p $(PS5_PORT) $(ELF)

@@ -1,0 +1,64 @@
+libsmb2's readv()/writev() for platforms without them (the PS2's among them) copied through a buffer of
+everything left to transfer, allocated on every call: a megabyte for a large request or reply. When that
+allocation failed they returned -1 without setting errno, which the socket code took for a fatal error
+("Read from socket failed, errno:0"): large writes to the PS2 reset the connection. The copy is now at most
+64 KiB a call (both may transfer less than asked for; the callers come back for the rest), and a failed
+allocation is ENOMEM. Otherwise unchanged: one read or write per call, as before.
+
+diff -ru a/lib/compat.c b/lib/compat.c
+--- a/lib/compat.c
++++ b/lib/compat.c
+@@ -487,6 +487,10 @@
+ #endif
+ 
+ #ifdef NEED_WRITEV
++/* At most this much is copied and written by one readv() or writev(): they may transfer less than asked
++   for, and the callers come back for the rest. The whole of a large request or reply (a megabyte) was
++   allocated on every call before, and the PS2 lost connections when that failed. */
++#define COMPAT_IOV_MAX_COPY (64 * 1024)
+ ssize_t writev(t_socket fd, const struct iovec* vector, int count)
+ {
+         /* Find the total number of bytes to be written.  */
+@@ -504,12 +508,14 @@
+                 }
+                 bytes += vector[i].iov_len;
+         }
++        if (bytes > COMPAT_IOV_MAX_COPY)
++                bytes = COMPAT_IOV_MAX_COPY;
+ 
+         buffer = (char *)malloc(bytes);
+-        if (buffer == NULL)
+-                /* XXX I don't know whether it is acceptable to try writing
+-                the data in chunks.  Probably not so we just fail here.  */
++        if (buffer == NULL) {
++                errno = ENOMEM;
+                 return -1;
++        }
+         /* Copy the data into BUFFER.  */
+         to_copy = bytes;
+         bp = buffer;
+@@ -531,6 +537,9 @@
+ #endif
+ 
+ #ifdef NEED_READV
++#ifndef COMPAT_IOV_MAX_COPY
++#define COMPAT_IOV_MAX_COPY (64 * 1024)
++#endif
+ ssize_t readv(t_socket fd, const struct iovec* vector, int count)
+ {
+         /* Find the total number of bytes to be read.  */
+@@ -548,9 +557,13 @@
+                 }
+                 bytes += vector[i].iov_len;
+         }
++        if (bytes > COMPAT_IOV_MAX_COPY)
++                bytes = COMPAT_IOV_MAX_COPY;
+         buffer = (char *)malloc(bytes);
+-        if (buffer == NULL)
++        if (buffer == NULL) {
++                errno = ENOMEM;
+                 return -1;
++        }
+ 
+         /* Read the data.  */
+         bytes_read = read((int)fd, buffer, bytes);
