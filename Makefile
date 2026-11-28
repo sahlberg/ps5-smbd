@@ -51,6 +51,11 @@ PS2_NET  := $(if $(PS2_IP),-DSMBD_PS2_IP='"$(PS2_IP)"' -DSMBD_PS2_GW='"$(PS2_GW)
 .deps/ps2/lib/libsmb2.a .deps/ps2/lib/libdcerpc.a:
 	tools/build-libsmb2.sh ps2
 
+# the TCP/IP stack with 32 TCP connections, not ps2sdk's 5 (tools/build-ps2ip.sh)
+PS2IP_TCP_PCBS ?= 32
+.deps/ps2/lib/libps2ip.a:
+	PS2IP_TCP_PCBS=$(PS2IP_TCP_PCBS) tools/build-ps2ip.sh
+
 build/ps2/dev9_irx.c: $(PS2SDK)/iop/irx/ps2dev9.irx
 	mkdir -p build/ps2 && bin2c $< $@ DEV9_irx
 build/ps2/netman_irx.c: $(PS2SDK)/iop/irx/netman.irx
@@ -84,12 +89,12 @@ build/ps2/ps2fs_irx.c: $(PS2SDK)/iop/irx/ps2fs.irx
 
 ps2: $(PS2_ELF)
 
-$(PS2_ELF): .deps/ps2/lib/libsmb2.a .deps/ps2/lib/libdcerpc.a $(PS2_SRCS) $(HDRS) $(PS2_IRX)
+$(PS2_ELF): .deps/ps2/lib/libsmb2.a .deps/ps2/lib/libdcerpc.a .deps/ps2/lib/libps2ip.a $(PS2_SRCS) $(HDRS) $(PS2_IRX)
 	mips64r5900el-ps2-elf-gcc -D_EE -G0 -O2 -Wall -std=gnu11 -DSMBD_VERSION='"$(VERSION)"' -DSMBD_HOST \
-	  -DSMBD_TRACE_FILE='"mc0:/smbd.log"' $(PS2_NET) $(PS2_CFLAGS) \
+	  -DSMBD_TRACE_FILE='"mc0:/smbd.log"' -DMEMP_NUM_TCP_PCB=$(PS2IP_TCP_PCBS) $(PS2_NET) $(PS2_CFLAGS) \
 	  -Isrc/ps2 -Isrc -I.deps/ps2/include -I$(PS2SDK)/ee/include -I$(PS2SDK)/common/include \
 	  -T$(PS2SDK)/ee/startup/linkfile -L$(PS2SDK)/ee/lib -Wl,-zmax-page-size=128 -Wl,--wrap=stat,--wrap=lstat,--wrap=unlink,--wrap=rmdir,--wrap=rename,--wrap=open,--wrap=mkdir,--wrap=chmod,--wrap=utimes,--wrap=opendir,--wrap=readdir,--wrap=closedir -o $@ $(PS2_SRCS) $(PS2_IRX) \
-	  .deps/ps2/lib/libdcerpc.a .deps/ps2/lib/libsmb2.a -lnetman -lps2ip -lmc -lfileXio -lpatches -ldebug
+	  .deps/ps2/lib/libdcerpc.a .deps/ps2/lib/libsmb2.a -lnetman .deps/ps2/lib/libps2ip.a -lmc -lfileXio -lpatches -ldebug
 
 DOCKER ?= docker
 ps2-docker:

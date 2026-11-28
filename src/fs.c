@@ -1076,7 +1076,9 @@ static int query_directory(struct smb2_server *srvr, struct smb2_context *smb2,
 		if (!match(h->pattern, name))
 			continue;
 		snprintf(full, sizeof(full), "%s/%s", h->path, name);
-		if (stat(full, &st) < 0 && lstat(full, &st) < 0)
+		/* the PS2's devices know no "." or ".." in a path: those are the folder itself */
+		if (stat(full, &st) < 0 && lstat(full, &st) < 0 &&
+		    (!(!strcmp(name, ".") || !strcmp(name, "..")) || stat(h->path, &st) < 0))
 			continue;
 		need = wire_size(req->file_information_class, name);
 		if (!need) {

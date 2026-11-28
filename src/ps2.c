@@ -681,6 +681,42 @@ int __wrap_utimes(const char *path, const struct timeval tv[2])
 	return hdd_changing(&path, out, sizeof(out)) < 0 ? -1 : __real_utimes(path, tv);
 }
 
+static int mc_path(const char *path, const char **rest);
+
+/* On a memory card, stat() of a name that is not there succeeds: in PCSX2 with no file type, on a real card
+   as a folder. So a memory card's answer is checked against the card's own directory (libmc): the name
+   must be listed. */
+static int mc_listed(const char *path)
+{
+	static sceMcTblGetDir entry;
+	const char *rest;
+	int port = mc_path(path, &rest), ret = 0;
+
+	if (port < 0)
+		return 1;
+	while (rest[0] == '/' && rest[1] == '/')
+		rest++;
+	if (!rest[0] || !strcmp(rest, "/"))
+		return 1; /* the card's root */
+	if (mcGetDir(port, 0, rest, 0, 1, &entry) < 0)
+		return 0;
+	mcSync(0, NULL, &ret);
+	return ret > 0;
+}
+
+static int stat_checked(int (*real)(const char *, struct stat *), const char *path, struct stat *st)
+{
+	int r;
+
+	memset(st, 0, sizeof(*st));
+	r = real(path, st);
+	if (r == 0 && ((st->st_mode & S_IFMT) == 0 || !mc_listed(path))) {
+		errno = ENOENT;
+		return -1;
+	}
+	return r;
+}
+
 /* stat() and lstat(): the root and the partitions answered here */
 static int hdd_stat(const char **path, char *out, size_t size, struct stat *st)
 {
@@ -701,7 +737,7 @@ int __wrap_lstat(const char *path, struct stat *st)
 	char out[1100];
 	int r = hdd_stat(&path, out, sizeof(out), st);
 
-	return r <= 0 ? r : __real_lstat(path, st);
+	return r <= 0 ? r : stat_checked(__real_lstat, path, st);
 }
 
 /* PFS free space; the partition's size from the drive (its sub-partitions too) */
@@ -862,8 +898,8 @@ int __wrap_rename(const char *from, const char *to)
 	return 0;
 }
 
-/* On a memory card, stat() of a file that does not exist succeeds (st_mode without a file type); the
-   server would then open a missing file without O_CREAT. Linked with -Wl,--wrap=stat. */
+/* stat() through stat_checked(): a missing file on a memory card is ENOENT, not a success that would have
+   the server open it without O_CREAT, or take it for a folder. Linked with -Wl,--wrap=stat. */
 int __real_stat(const char *path, struct stat *st);
 int __wrap_stat(const char *path, struct stat *st)
 {
@@ -872,26 +908,28 @@ int __wrap_stat(const char *path, struct stat *st)
 
 	if (r <= 0)
 		return r;
-	r = __real_stat(path, st);
-
-	if (r == 0 && (st->st_mode & S_IFMT) == 0) {
-		errno = ENOENT;
-		return -1;
-	}
-	return r;
+	return stat_checked(__real_stat, path, st);
 }
 
-/* lseek64: the C library's lseek() is 32 bits wide, and an ISO on a USB drive is often larger */
+/* The C library's lseek() is 32 bits wide, and an ISO on a USB drive is often larger: lseek64 past 2 GB.
+   Only there: the memory cards' driver has no 64-bit seek, and every read and write on them failed. */
+static int seek_to(int fd, off_t offset)
+{
+	if (offset < 0x80000000LL)
+		return lseek(fd, (long)offset, SEEK_SET) < 0 ? -1 : 0;
+	return lseek64(fd, offset, SEEK_SET) < 0 ? -1 : 0;
+}
+
 ssize_t pread(int fd, void *buf, size_t count, off_t offset)
 {
-	if (lseek64(fd, offset, SEEK_SET) < 0)
+	if (seek_to(fd, offset) < 0)
 		return -1;
 	return read(fd, buf, count);
 }
 
 ssize_t pwrite(int fd, const void *buf, size_t count, off_t offset)
 {
-	if (lseek64(fd, offset, SEEK_SET) < 0)
+	if (seek_to(fd, offset) < 0)
 		return -1;
 	return write(fd, buf, count);
 }

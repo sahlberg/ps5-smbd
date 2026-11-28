@@ -1,3 +1,20 @@
+> **PS2: set the console's IP address when you build `ps2-smbd.elf`.** The address is compiled into the
+> ELF; there is no setting on the PS2. Give the address, the gateway and, if it is not 255.255.255.0, the
+> netmask:
+>
+> ```
+> make ps2 PS2_IP=192.168.1.50 PS2_GW=192.168.1.1 PS2_NETMASK=255.255.255.0
+> ```
+>
+> or, without the PS2 toolchain installed, in the ps2dev container (`DOCKER=podman` for podman):
+>
+> ```
+> make ps2-docker PS2_IP=192.168.1.50 PS2_GW=192.168.1.1
+> ```
+>
+> Built without `PS2_IP` (as the GitHub Actions artifact is), the PS2 asks for an address by DHCP instead.
+> The address it uses is shown on the screen at start.
+
 The [ps2 fork](https://github.com/sahlberg/ps5-smbd/tree/ps2) contains a port to the PS2 EE.
 The [ps3 fork](https://github.com/sahlberg/ps5-smbd/tree/ps3) contains a port to the PS3.
 
@@ -8,7 +25,10 @@ FAT/exFAT USB drives are `usb0` and `usb1` (numbered in the order they are found
 PS2 the hard drive is there too: APA as `hdd0` (and `hdd1`), each PFS partition a folder, or FAT/exFAT as
 `ata0` (and `ata1`); they are left out when there is no such drive, as on a slim. `\\<ip>` alone lists
 the shares (srvsvc).
-Username `ps5`, password `ps5`.
+Username `ps2`, password `ps2`.
+
+Tested on a PS2 slim: the memory cards and a USB drive, from the Linux kernel client and libsmb2's tools.
+The fat PS2's hard drive (`hdd0`, `ata0`) has not been tried on a console yet.
 
 <p align="center"><img src="docs/media/logo.png" width="520" alt="ps5-smbd, SMB server payload"></p>
 
