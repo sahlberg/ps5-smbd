@@ -40,7 +40,7 @@ esac
 mkdir -p "$src" "$build"
 archive="$src/libsmb2-$LIBSMB2_COMMIT.tar.gz"
 if [[ ! -f "$archive" ]]; then
-  curl -fsSL -o "$archive.part" "https://github.com/sahlberg/libsmb2/archive/$LIBSMB2_COMMIT.tar.gz"
+  curl -fsSL --retry 5 --retry-all-errors -o "$archive.part" "https://github.com/sahlberg/libsmb2/archive/$LIBSMB2_COMMIT.tar.gz"
   mv "$archive.part" "$archive"
 fi
 echo "$LIBSMB2_SHA256  $archive" | sha256sum -c - >/dev/null

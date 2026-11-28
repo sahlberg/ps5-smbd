@@ -24,7 +24,7 @@ out="$root/.deps/ps2/lib/libps2ip.a"
 
 fetch() { # file url sha256
   if [[ ! -f "$src/$1" ]]; then
-    curl -fsSL -o "$src/$1.part" "$2"
+    curl -fsSL --retry 5 --retry-all-errors -o "$src/$1.part" "$2"
     mv "$src/$1.part" "$src/$1"
   fi
   echo "$3  $src/$1" | sha256sum -c - >/dev/null
