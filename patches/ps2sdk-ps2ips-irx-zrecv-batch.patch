@@ -1,0 +1,48 @@
+ps2ips.irx's recv() answered the EE with whatever lwIP had at that moment. A reader on the EE asks as soon
+as select() reports data, which is usually one TCP segment: every ~1.4 KiB of an upload then cost a select()
+and a recv() RPC and a SIF DMA (uploads into an SMB server on the EE came in at about 650 KiB/s, 820 bytes an
+RPC). do_recv() now keeps receiving on the IOP, up to what was asked for, while more arrives within
+RECV_BATCH_WAIT_US (1 ms) of the last piece. Applies after ps2sdk-ps2ips-irx-zbuff-size.patch.
+
+diff -ru a/iop/tcpip/tcpips/src/ps2ips.c b/iop/tcpip/tcpips/src/ps2ips.c
+--- a/iop/tcpip/tcpips/src/ps2ips.c
++++ b/iop/tcpip/tcpips/src/ps2ips.c
+@@ -43,6 +43,11 @@
+ #define BUFF_SIZE	(1024)
+ #endif
+ 
++/* how long do_recv() waits for the next piece of what the EE asked for (see there) */
++#ifndef RECV_BATCH_WAIT_US
++#define RECV_BATCH_WAIT_US	1000
++#endif
++
+ #define MIN(a, b)	(((a)<(b))?(a):(b))
+ #define RDOWN_64(a)	(((a) >> 6) << 6)
+ 
+@@ -156,6 +161,26 @@
+ 	// Do actual TCP recv
+ 	rlen = recv(recv_pkt->socket, lwip_buffer + s_offset, recvlen, recv_pkt->flags);
+ 
++	/* Collect more here before answering, while it arrives: the EE asked for recvlen and a reader asks
++	   as soon as anything is there, so every TCP segment cost it a select() and a recv() RPC (uploads
++	   came in at about 650 KiB/s, 820 bytes an RPC). Up to RECV_BATCH_WAIT_US for each next piece. */
++	while (rlen > 0 && rlen < recvlen && recvlen > 64) {
++		struct timeval tv;
++		fd_set readset;
++		int more;
++
++		FD_ZERO(&readset);
++		FD_SET(recv_pkt->socket, &readset);
++		tv.tv_sec = 0;
++		tv.tv_usec = RECV_BATCH_WAIT_US;
++		if (select(recv_pkt->socket + 1, &readset, NULL, NULL, &tv) <= 0)
++			break;
++		more = recv(recv_pkt->socket, lwip_buffer + s_offset + rlen, recvlen - rlen, MSG_DONTWAIT);
++		if (more <= 0)
++			break;
++		rlen += more;
++	}
++
+ 	if(rlen <= 0) goto recv_end;
+ 	if(rlen <= 64) srest = rlen;
+ 

@@ -61,6 +61,8 @@ PS2IPS_IRX ?= .deps/ps2/irx/ps2ips.irx
 # lwIP on the IOP: ours, with a TCP send buffer of PS2IP_NM_SND_SEGS segments (ps2sdk's: 4; at most 44)
 PS2IP_NM_IRX ?= .deps/ps2/irx/ps2ip-nm.irx
 PS2IP_NM_SND_SEGS ?= 32
+PS2IP_NM_TCP_WND ?= 65535
+PS2IP_NM_POOL ?= 64
 # bytes one recv()/send() RPC moves in our ps2ips.irx; with ps2sdk's own (PS2IPS_IRX=...) at most 992 (its bug)
 PS2IPS_BUFF_SIZE ?= 16384
 ifeq ($(origin PS2IPS_IRX),command line)
@@ -85,7 +87,7 @@ endif
 # ps2ip_set_safe_mtu() (tools/build-ps2ip.sh, src/ps2ip_mtu.c); and the EE's side of lwIP on the IOP
 PS2IP_TCP_PCBS ?= 32
 .deps/ps2/lib/libps2ip.a .deps/ps2/lib/libps2ips.a .deps/ps2/irx/ps2ips.irx .deps/ps2/irx/ps2ip-nm.irx &: tools/build-ps2ip.sh src/ps2ip_mtu.c $(wildcard patches/ps2sdk-*.patch)
-	rm -f .deps/ps2/lib/libps2ip.a .deps/ps2/lib/libps2ips.a .deps/ps2/irx/ps2ips.irx .deps/ps2/irx/ps2ip-nm.irx && PS2IP_TCP_PCBS=$(PS2IP_TCP_PCBS) PS2IPS_BUFF_SIZE=$(PS2IPS_BUFF_SIZE) PS2IP_NM_SND_SEGS=$(PS2IP_NM_SND_SEGS) tools/build-ps2ip.sh
+	rm -f .deps/ps2/lib/libps2ip.a .deps/ps2/lib/libps2ips.a .deps/ps2/irx/ps2ips.irx .deps/ps2/irx/ps2ip-nm.irx && PS2IP_TCP_PCBS=$(PS2IP_TCP_PCBS) PS2IPS_BUFF_SIZE=$(PS2IPS_BUFF_SIZE) PS2IP_NM_SND_SEGS=$(PS2IP_NM_SND_SEGS) PS2IP_NM_TCP_WND=$(PS2IP_NM_TCP_WND) PS2IP_NM_POOL=$(PS2IP_NM_POOL) tools/build-ps2ip.sh
 
 build/ps2/dev9_irx.c: $(PS2SDK)/iop/irx/ps2dev9.irx
 	mkdir -p build/ps2 && bin2c $< $@ DEV9_irx
@@ -134,7 +136,7 @@ $(PS2_ELF): $(filter .deps/%,$(PS2_LIBS)) $(PS2_SRCS) $(HDRS) $(PS2_IRX)
 DOCKER ?= docker
 ps2-docker:
 	$(DOCKER) run --rm -v "$(CURDIR)":/src:z -w /src ps2dev/ps2dev:latest \
-	  sh -c 'apk add -q bash cmake curl make patch python3 && make ps2 PS2_IP=$(PS2_IP) PS2_GW=$(PS2_GW) PS2_NETMASK=$(PS2_NETMASK) PS2_LOGHOST=$(PS2_LOGHOST) PS2_TRACE=$(PS2_TRACE) PS2_NOSIGN=$(PS2_NOSIGN) PS2_LOGFILE=$(PS2_LOGFILE) PS2_IOPSTACK=$(PS2_IOPSTACK) PS2_NOHDD=$(PS2_NOHDD) PS2_EXEC=$(PS2_EXEC) $(if $(filter command line,$(origin PS2IPS_IRX)),PS2IPS_IRX=$(PS2IPS_IRX)) PS2IPS_BUFF_SIZE=$(PS2IPS_BUFF_SIZE) PS2IP_NM_SND_SEGS=$(PS2IP_NM_SND_SEGS) $(if $(filter command line,$(origin PS2IP_NM_IRX)),PS2IP_NM_IRX=$(PS2IP_NM_IRX)) PS2_CFLAGS="$(PS2_CFLAGS)"'
+	  sh -c 'apk add -q bash cmake curl make patch python3 && make ps2 PS2_IP=$(PS2_IP) PS2_GW=$(PS2_GW) PS2_NETMASK=$(PS2_NETMASK) PS2_LOGHOST=$(PS2_LOGHOST) PS2_TRACE=$(PS2_TRACE) PS2_NOSIGN=$(PS2_NOSIGN) PS2_LOGFILE=$(PS2_LOGFILE) PS2_IOPSTACK=$(PS2_IOPSTACK) PS2_NOHDD=$(PS2_NOHDD) PS2_EXEC=$(PS2_EXEC) $(if $(filter command line,$(origin PS2IPS_IRX)),PS2IPS_IRX=$(PS2IPS_IRX)) PS2IPS_BUFF_SIZE=$(PS2IPS_BUFF_SIZE) PS2IP_NM_SND_SEGS=$(PS2IP_NM_SND_SEGS) PS2IP_NM_TCP_WND=$(PS2IP_NM_TCP_WND) PS2IP_NM_POOL=$(PS2IP_NM_POOL) $(if $(filter command line,$(origin PS2IP_NM_IRX)),PS2IP_NM_IRX=$(PS2IP_NM_IRX)) PS2_CFLAGS="$(PS2_CFLAGS)"'
 
 deploy: $(ELF)
 	$(PS5_DEPLOY) -h $(PS5_HOST) -p $(PS5_PORT) $(ELF)

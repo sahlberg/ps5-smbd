@@ -1,0 +1,21 @@
+The IOP lwIP's sys_arch_sem_wait() (ps2ip.irx, ps2ip-nm.irx) took a timeout of 1 for a poll. For lwIP it
+is 1 ms (0 is forever, there is no poll value), and lwip_select() rounds every timeout below 1 ms up to 1:
+select() with a short timeout returned at once instead of waiting for the socket.
+
+diff -ru a/iop/tcpip/tcpip-base/sys_arch.c b/iop/tcpip/tcpip-base/sys_arch.c
+--- a/iop/tcpip/tcpip-base/sys_arch.c
++++ b/iop/tcpip/tcpip-base/sys_arch.c
+@@ -296,11 +296,8 @@
+ 		//Wait with no timeouts.
+ 		result=(WaitSema(*sem)==0)?0:SYS_ARCH_TIMEOUT;
+ 	}
+-	else if(timeout==1)
+-	{
+-		//Poll.
+-		result=(PollSema(*sem)==0)?0:SYS_ARCH_TIMEOUT;
+-	}
++	/* 1 is a 1 ms wait, not a poll: lwIP has no "poll" value here, and lwip_select() rounds every
++	   timeout under 1 ms up to 1, so select() with a short timeout returned at once without waiting. */
+ 	else
+ 	{
+ 		//Use alarm to timeout.

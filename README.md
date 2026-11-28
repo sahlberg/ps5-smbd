@@ -33,13 +33,15 @@ The fat PS2's hard drive (`hdd0`, `ata0`) has not been tried on a console yet.
 Build options besides the address:
 
 - `PS2_IOPSTACK=1`: TCP/IP (lwIP) on the IOP instead of the EE, about twice as fast: on a PS2 slim, reads
-  of about 1.9 MB/s against 0.87 MB/s (network only: a `smbd-null*` file, SMB unsigned, wired PS2). The
+  of about 1.8-1.9 MB/s against 0.87 MB/s, uploads of about 1.2 MB/s (network only: a `smbd-null*` file,
+  SMB unsigned, wired PS2). The
   IOP modules are built from ps2sdk's source with fixes that are not in ps2sdk yet (`patches/ps2sdk-*.patch`,
   ps2sdk PRs #982, #983, #984) and larger buffers.
 - `PS2_EXEC=1` (testing): a new build can be started from the network. Upload it to a share as
   `smbd-exec-NAME.elf` and read it, or log in as user `smbd-exec-NAME`; user `smbd-reload` starts
   `usb0:/ps2-smbd.elf`. No password is asked, so leave it out of a build for everyday use.
-- Files named `smbd-null*` read back as zeros without reading the drive, to time the network alone.
+- Files named `smbd-null*` read back as zeros and drop what is written to them, without using the drive,
+  to time the network alone in either direction.
 - `PS2_NOHDD=1` leaves out the hard drive's drivers (in PCSX2 without a drive image they wait a minute),
   `PS2_LOGFILE=usb0:/smbd-log.txt` writes the log to a file.
 

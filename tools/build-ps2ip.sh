@@ -16,6 +16,8 @@ LWIP_SHA256=ce0b7461c0ad9602c376f0bf07c5eb7253b48c7bf66f011c6bf3e2a96731c539
 PS2IP_TCP_PCBS="${PS2IP_TCP_PCBS:-32}"
 PS2IPS_BUFF_SIZE="${PS2IPS_BUFF_SIZE:-16384}"  # ps2ips.irx: bytes a recv()/send() RPC moves (ps2sdk's: 1024)
 PS2IP_NM_SND_SEGS="${PS2IP_NM_SND_SEGS:-32}"   # ps2ip-nm.irx: TCP send buffer, in segments (ps2sdk's: 4; at most 44, lwIP keeps it in 16 bits)
+PS2IP_NM_TCP_WND="${PS2IP_NM_TCP_WND:-65535}"  # ps2ip-nm.irx: TCP receive window (ps2sdk's: 32768; at most 65535)
+PS2IP_NM_POOL="${PS2IP_NM_POOL:-64}"            # ps2ip-nm.irx: pbufs for received frames (ps2sdk's: 32), to hold the window
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
 src="$root/.deps/src"
@@ -86,11 +88,11 @@ irx="$(find "$sdk/iop/tcpip/tcpips" -name ps2ips.irx | head -1)"
 mkdir -p "$(dirname "$out_irx")"
 cp "$irx" "$out_irx"
 echo "ps2ips.irx ${PS2SDK_COMMIT:0:8} (BUFF_SIZE $PS2IPS_BUFF_SIZE) in $out_irx"
-# and lwIP on the IOP itself, ps2ip-nm.irx, with a larger TCP send buffer (patches/ps2sdk-ps2ip-nm-snd-buf.patch;
+# and lwIP on the IOP itself, ps2ip-nm.irx, with a larger TCP send buffer (patches/ps2sdk-ps2ip-nm-buffers.patch;
 # lwIP queues up to 4 segments per TCP_MSS of it, MEMP_NUM_TCP_SEG has to hold them)
-IOP_CFLAGS="-DTCP_SND_BUF=$((1460 * PS2IP_NM_SND_SEGS)) -DMEMP_NUM_TCP_SEG=$((4 * PS2IP_NM_SND_SEGS))" \
+IOP_CFLAGS="-DTCP_SND_BUF=$((1460 * PS2IP_NM_SND_SEGS)) -DMEMP_NUM_TCP_SEG=$((4 * PS2IP_NM_SND_SEGS)) -DTCP_WND=$PS2IP_NM_TCP_WND -DPBUF_POOL_SIZE=$PS2IP_NM_POOL" \
   make -C "$sdk/iop/tcpip/tcpip-netman" PS2SDKSRC="$sdk" >/dev/null
 nm_irx="$(find "$sdk/iop/tcpip/tcpip-netman" -name ps2ip-nm.irx | head -1)"
 [[ -n "$nm_irx" ]] || { echo "ps2ip-nm.irx not built" >&2; exit 1; }
 cp "$nm_irx" "$out_nm"
-echo "ps2ip-nm.irx ${PS2SDK_COMMIT:0:8} (TCP_SND_BUF $PS2IP_NM_SND_SEGS segments) in $out_nm"
+echo "ps2ip-nm.irx ${PS2SDK_COMMIT:0:8} (TCP_SND_BUF $PS2IP_NM_SND_SEGS segments, TCP_WND $PS2IP_NM_TCP_WND, $PS2IP_NM_POOL pbufs) in $out_nm"

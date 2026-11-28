@@ -1,0 +1,40 @@
+Lets the build set the IOP lwIP's TCP send buffer, receive window and pbuf pool (ps2ip-nm.irx;
+tools/build-ps2ip.sh PS2IP_NM_SND_SEGS, PS2IP_NM_TCP_WND, PS2IP_NM_POOL). With ps2sdk's 4 segments of send
+buffer (5840 bytes) a server on the EE sending through ps2ips waited about 6 ms for the wake-up after each
+ACK (about 850 KiB/s); with a 32 KiB receive window a client's upload stalled while the EE fetched the data.
+
+diff -ru a/iop/tcpip/tcpip-base/include/lwipopts.h b/iop/tcpip/tcpip-base/include/lwipopts.h
+--- a/iop/tcpip/tcpip-base/include/lwipopts.h
++++ b/iop/tcpip/tcpip-base/include/lwipopts.h
+@@ -117,7 +117,10 @@
+ /**
+  * PBUF_POOL_SIZE: the number of buffers in the pbuf pool.
+  */
+-#define PBUF_POOL_SIZE		32	//SP193: should be at least ((TCP_WND/PBUF_POOL_BUFSIZE)+1). But that is too small to handle simultaneous connections.
++#ifndef PBUF_POOL_SIZE	/* the build can set it, with TCP_WND */
++#define PBUF_POOL_SIZE		32
++#endif
++//SP193 on PBUF_POOL_SIZE: should be at least ((TCP_WND/PBUF_POOL_BUFSIZE)+1). But that is too small to handle simultaneous connections.
+ 
+ /**
+  * LWIP_TCPIP_CORE_LOCKING==1: matches lwIP 2.2.1's upstream default. Socket
+@@ -145,11 +148,17 @@
+ /* TCP Maximum segment size. */
+ #define TCP_MSS                 1460
+ 
+-/* TCP sender buffer space (bytes). */
++/* TCP sender buffer space (bytes). The build can set it (-DTCP_SND_BUF=, with MEMP_NUM_TCP_SEG at least
++   4 * TCP_SND_BUF / TCP_MSS): with 4 segments, a sender on the EE waited for every ACK. */
++#ifndef TCP_SND_BUF
+ #define TCP_SND_BUF             (TCP_MSS*4)
++#endif
+ 
+-/* TCP receive window. */
++/* TCP receive window. The build can set it (-DTCP_WND=, at most 65535 without window scaling, with
++   PBUF_POOL_SIZE at least TCP_WND / PBUF_POOL_BUFSIZE + 1). */
++#ifndef TCP_WND
+ #define TCP_WND                 32768
++#endif
+ 
+ /* ---------- DHCP options ---------- */
+ #ifdef PS2IP_DHCP

@@ -56,7 +56,7 @@ struct handle {
 	int fd;
 	void *pipe; /* a named pipe on IPC$ (rpc.c) instead of a file */
 	int delete_on_close;
-	int null_read; /* a test file (smbd-null*): reads are zeros, the device is not read (see read_file) */
+	int null_read; /* a test file (smbd-null*): reads are zeros, writes are dropped, the device is not used */
 	int exec_on_read; /* make ps2 PS2_EXEC=1: a file named smbd-exec*, run when it is read (see read_file) */
 	char path[PATH_MAX];
 	/* directory listing state */
@@ -827,6 +827,8 @@ static int write_file(struct smb2_server *srvr, struct smb2_context *smb2, struc
 	}
 	if (h->fd < 0)
 		return reply(smb2, SMB2_WRITE, SMB2_STATUS_INVALID_DEVICE_REQUEST);
+	if (h->null_read)
+		done = req->length; /* a test file (smbd-null*): the data is dropped, the device is not written */
 	while (done < req->length) {
 		ssize_t n = pwrite(h->fd, req->buf + done, req->length - done, (off_t)(req->offset + done));
 
