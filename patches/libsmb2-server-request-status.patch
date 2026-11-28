@@ -1,0 +1,21 @@
+libsmb2's server passed a request's header bytes 8-11 to its callback as the status. In a request they are
+the ChannelSequence and Reserved (SMB 3.x), which the Linux kernel client raises on every reconnect; the
+negotiate callback took a status other than success for "context is being destroyed" and returned without
+a reply. So once its session dropped, the kernel client could never connect again: each new connection's
+negotiate went unanswered. Requests are passed on with SMB2_STATUS_SUCCESS.
+
+diff -ru a/lib/socket.c b/lib/socket.c
+--- a/lib/socket.c
++++ b/lib/socket.c
+@@ -1119,7 +1119,10 @@
+         if (smb2_is_server(smb2)) {
+                 /* queue requests to correlate our replies we send back later */
+                 SMB2_LIST_ADD_END(&smb2->waitqueue, pdu);
+-                pdu->cb(smb2, smb2->hdr.status, pdu->payload, pdu->cb_data);
++                /* a request has no status: those four bytes are its ChannelSequence and Reserved (SMB 3.x),
++                   which a client raises on each reconnect. Passed on as the status, a negotiate with one
++                   was dropped as "context is being destroyed", and the client could not reconnect. */
++                pdu->cb(smb2, SMB2_STATUS_SUCCESS, pdu->payload, pdu->cb_data);
+                 smb2->pdu = smb2->next_pdu;
+                 smb2->next_pdu = NULL;
+         } else {
