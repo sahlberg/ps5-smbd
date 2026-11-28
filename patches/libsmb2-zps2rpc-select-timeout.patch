@@ -1,0 +1,48 @@
+With lwIP on the IOP (PS2RPC), the server's select() was now and then not woken when a socket it waited
+on to send became writable again: a large reply that had filled lwIP's send buffer then waited out the
+100 ms timeout, though the client's ACKs had emptied the buffer at once (25-88 ms stalls, half of a 1 MiB
+read). While replies wait to be sent, the timeout is 2 ms there. The missed wake-up itself is in lwIP or
+ps2ips on the IOP, not yet found.
+
+--- a/lib/libsmb2.c
++++ b/lib/libsmb2.c
+@@ -5605,6 +5605,7 @@
+         int ready;
+         short events;
+         struct timeval timeout;
++        int output_pending;
+         int err = -1;
+         static const char *default_domain = "WORKGROUP";
+         time_t now;
+@@ -5653,6 +5654,7 @@
+                 FD_ZERO(&wfds);
+                 FD_SET(server->fd, &rfds);
+                 maxfd = server->fd;
++                output_pending = 0;
+ 
+                 for (smb2 = smb2_active_contexts(); smb2; smb2 = smb2->next) {
+                         if (SMB2_VALID_SOCKET(smb2_get_fd(smb2))) {
+@@ -5663,6 +5665,7 @@
+                                         }
+                                         if (events & POLLOUT) {
+                                                 FD_SET(smb2_get_fd(smb2), &wfds);
++                                                output_pending = 1;
+                                         }
+                                         if (smb2_get_fd(smb2) > (t_socket)maxfd) {
+                                                 maxfd = smb2_get_fd(smb2);
+@@ -5678,6 +5681,15 @@
+                 /* 100ms select timeout to allow periodic pdu timeouts */
+                 timeout.tv_sec = 0;
+                 timeout.tv_usec = 100000;
++#if defined(__PS2__) && defined(_EE) && defined(PS2RPC)
++                /* lwIP on the IOP (ps2ips) now and then does not wake a
++                 * select() waiting for a socket to become writable: a reply
++                 * that filled the send buffer then waited out the timeout,
++                 * though the ACKs had emptied it at once. */
++                if (output_pending) {
++                        timeout.tv_usec = 2000;
++                }
++#endif
+ 
+                 ready = select(
+                             maxfd + 1,

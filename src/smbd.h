@@ -33,6 +33,9 @@ unsigned long ps2_heap_largest_kb(void); /* the PS2's largest free block (src/ps
 #ifdef SMBD_PS2_LOGHOST
 void ps2_log_udp(const char *line); /* the PS2's log to SMBD_PS2_LOGHOST, UDP port 5140 (src/ps2.c) */
 #endif
+#ifdef SMBD_PS2_EXEC
+void ps2_exec(const char *path); /* runs the ELF at path instead of this one; returns only if it cannot */
+#endif
 int share_available(int index);
 /* 1 and the device a share's folder is on, or 0 when the share is not there now (a device may be 0) */
 int share_device(int index, unsigned long long *device);

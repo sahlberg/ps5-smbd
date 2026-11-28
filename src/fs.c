@@ -56,6 +56,8 @@ struct handle {
 	int fd;
 	void *pipe; /* a named pipe on IPC$ (rpc.c) instead of a file */
 	int delete_on_close;
+	int null_read; /* a test file (smbd-null*): reads are zeros, the device is not read (see read_file) */
+	int exec_on_read; /* make ps2 PS2_EXEC=1: a file named smbd-exec*, run when it is read (see read_file) */
 	char path[PATH_MAX];
 	/* directory listing state */
 	DIR *dir;
@@ -356,6 +358,21 @@ static int authorize(struct smb2_server *srvr, struct smb2_context *smb2, const 
                      const char *workstation)
 {
 	(void)srvr;
+#ifdef SMBD_PS2_EXEC
+	/* make ps2 PS2_EXEC=1 (testing): logging in as smbd-reload runs usb0:/ps2-smbd.elf, as smbd-exec-NAME
+	   usb0:/smbd-exec-NAME.elf, whatever the password, and before any share is needed (a build whose file
+	   access is broken can be replaced this way too) */
+	if (user && (!strcasecmp(user, "smbd-reload") || !strncasecmp(user, "smbd-exec-", 10))) {
+		char path[128];
+
+		if (!strcasecmp(user, "smbd-reload"))
+			snprintf(path, sizeof(path), "usb0:/ps2-smbd.elf");
+		else
+			snprintf(path, sizeof(path), "usb0:/%s.elf", user);
+		ps2_exec(path);
+		return -1;
+	}
+#endif
 	if (!user || strcasecmp(user, SMBD_USER)) {
 		smbd_log("login refused: user \"%s\" from %s", user ? user : "", workstation ? workstation : "?");
 		return -1;
@@ -634,6 +651,16 @@ static int open_file(struct smb2_server *srvr, struct smb2_context *smb2, struct
 		share_device(share, &h->device); /* request_share just found it there */
 	h->delete_on_close = (req->create_options & SMB2_FILE_DELETE_ON_CLOSE) != 0;
 	snprintf(h->path, sizeof(h->path), "%s", path);
+#ifdef _EE
+	{
+		const char *base = strrchr(path, '/');
+
+		h->null_read = !strncasecmp(base ? base + 1 : path, "smbd-null", 9);
+#ifdef SMBD_PS2_EXEC
+		h->exec_on_read = !strncasecmp(base ? base + 1 : path, "smbd-exec", 9);
+#endif
+	}
+#endif
 
 	memset(rep, 0, sizeof(*rep));
 	rep->create_action = (uint32_t)action;
@@ -742,10 +769,29 @@ static int read_file(struct smb2_server *srvr, struct smb2_context *smb2, struct
 		return reply(smb2, SMB2_READ, SMB2_STATUS_INVALID_DEVICE_REQUEST);
 	if (!req->length)
 		return reply(smb2, SMB2_READ, SMB2_STATUS_END_OF_FILE);
-	buf = malloc(req->length);
-	if (!buf)
-		return reply(smb2, SMB2_READ, SMB2_STATUS_INSUFFICIENT_RESOURCES);
-	n = pread(h->fd, buf, req->length, (off_t)req->offset);
+#ifdef SMBD_PS2_EXEC
+	if (h->exec_on_read) {
+		/* Not on open: an upload creates and writes the file, a read is asked for. This does not return
+		   when the ELF runs; the client's connection just goes. */
+		close(h->fd);
+		h->fd = -1;
+		ps2_exec(h->path);
+		return reply(smb2, SMB2_READ, SMB2_STATUS_INVALID_DEVICE_REQUEST);
+	}
+#endif
+	if (h->null_read) {
+		/* On the PS2, a file named smbd-null*: zeros instead of its content, to time the network without the
+		   device (open, stat and the size are the real file's). */
+		buf = calloc(1, req->length);
+		if (!buf)
+			return reply(smb2, SMB2_READ, SMB2_STATUS_INSUFFICIENT_RESOURCES);
+		n = (ssize_t)req->length;
+	} else {
+		buf = malloc(req->length);
+		if (!buf)
+			return reply(smb2, SMB2_READ, SMB2_STATUS_INSUFFICIENT_RESOURCES);
+		n = pread(h->fd, buf, req->length, (off_t)req->offset);
+	}
 	if (n <= 0) {
 		int e = errno;
 		free(buf);

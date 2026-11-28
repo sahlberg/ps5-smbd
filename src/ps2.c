@@ -27,8 +27,16 @@
 #include <sbv_patches.h>
 #include <sifrpc.h>
 #include <libmc.h>
+#ifdef SMBD_PS2_IOP_STACK
+/* lwIP on the IOP (make ps2 PS2_IOPSTACK=1): the sockets are RPCs to ps2ips.irx, which runs ps2ip-nm.irx's
+   lwIP next to SMAP; libsmb2 is built with PS2RPC. ps2ip_getconfig() and ps2ip_setconfig() reach it
+   through the C library (sys/socket.h). */
+#include <ps2ips.h>
+#include <tcpip.h>
+#else
 #include <netman.h>
 #include <ps2ip.h>
+#endif
 #include <ps2sdkapi.h>
 #include <fileXio_rpc.h>
 #include <io_common.h>
@@ -51,6 +59,10 @@ IRX(USBMASS_BD);
 IRX(ATA_BD);
 IRX(PS2HDD);
 IRX(PS2FS);
+#ifdef SMBD_PS2_IOP_STACK
+IRX(PS2IP_NM);
+IRX(PS2IPS);
+#endif
 #undef IRX
 extern unsigned char DEV9_irx[];
 extern unsigned int size_DEV9_irx;
@@ -90,10 +102,12 @@ static int wait_for(int (*check)(void))
 	return 0;
 }
 
+#ifndef SMBD_PS2_IOP_STACK
 static int link_up(void)
 {
 	return NetManIoctl(NETMAN_NETIF_IOCTL_GET_LINK_STATUS, NULL, 0, NULL, 0) == NETMAN_NETIF_ETH_LINK_STATE_UP;
 }
+#endif
 
 static int dhcp_bound(void)
 {
@@ -110,6 +124,18 @@ static void say(const char *fmt, const char *arg)
 
 /* A fixed address (make ps2 PS2_IP=a.b.c.d PS2_GW=...), or DHCP when none is given. PCSX2's DEV9 sends the
    PS2's frames out of a host interface with pcap, so the host's own DHCP server on it never sees them. */
+#ifdef SMBD_PS2_LOGHOST
+/* "a.b.c.d" as an address in network order (for a sockaddr_in) */
+static uint32_t dotted_net(const char *text)
+{
+	unsigned int a = 0, b = 0, c = 0, d = 0;
+
+	sscanf(text, "%u.%u.%u.%u", &a, &b, &c, &d);
+	return (uint32_t)(a & 255) | (uint32_t)(b & 255) << 8 | (uint32_t)(c & 255) << 16 | (uint32_t)(d & 255) << 24;
+}
+#endif
+
+#ifndef SMBD_PS2_IOP_STACK
 static void dotted(const char *text, struct ip4_addr *out)
 {
 	unsigned int a = 0, b = 0, c = 0, d = 0;
@@ -132,6 +158,7 @@ static int static_address(struct ip4_addr *ip, struct ip4_addr *mask, struct ip4
 	return 0;
 #endif
 }
+#endif
 
 /* The shares besides the memory cards: the USB drives always, as one may be plugged in later; the hard
    drive's only when it is there. BDM mounts a drive's FAT/exFAT from a thread of its own, so ata0: may take
@@ -170,9 +197,11 @@ int ps2ip_set_safe_mtu(const char *ifname); /* in our libps2ip (src/ps2ip_mtu.c)
 
 int ps2_init(void)
 {
+#ifndef SMBD_PS2_IOP_STACK
 	struct ip4_addr ip, mask, gw;
+#endif
 	t_ip_info info;
-	int fixed, mtu;
+	int fixed, mtu = -1;
 
 	sceSifInitRpc(0);
 	while (!SifIopReset("", 0))
@@ -209,7 +238,9 @@ int ps2_init(void)
 	SifExecModuleBuffer(SMAP_irx, size_SMAP_irx, 0, NULL, NULL);
 	/* a fat PS2's hard drive, on DEV9 too: FAT/exFAT as ata0: and ata1: (ata_bd, through BDM), APA as hdd0:
 	   and hdd1: (ps2hdd, on ata_bd's ATA driver) with each PFS partition mounted as pfs0:..pfs3: (ps2fs).
-	   On a slim, which has no ATA, ata_bd does not stay and ps2hdd, missing its ATA driver, does not load. */
+	   On a slim, which has no ATA, ata_bd does not stay and ps2hdd, missing its ATA driver, does not load.
+	   make ps2 PS2_NOHDD=1 leaves them out: in PCSX2 without a hard drive image, ata_bd waits a minute. */
+#ifndef SMBD_PS2_NO_HDD
 	{
 		static char hdd_args[] = "-o\0" "8\0" "-n\0" "20";
 		static char pfs_args[] = "-m\0" "4\0" "-o\0" "12\0" "-n\0" "40";
@@ -221,6 +252,35 @@ int ps2_init(void)
 				SifExecModuleBuffer(PS2FS_irx, size_PS2FS_irx, sizeof(pfs_args), pfs_args, &ret);
 		}
 	}
+#endif
+#ifdef SMBD_PS2_IOP_STACK
+	/* lwIP on the IOP: its address as ps2ip-nm.irx's arguments (none: DHCP below), then the RPC server */
+	{
+#ifdef SMBD_PS2_IP
+		static const char nm_args[] = SMBD_PS2_IP "\0" SMBD_PS2_NETMASK "\0" SMBD_PS2_GW;
+		fixed = 1;
+#else
+		static const char nm_args[] = "0.0.0.0\0" "255.255.255.0\0" "0.0.0.0";
+		fixed = 0;
+#endif
+		int ret = -1;
+
+		if (SifExecModuleBuffer(PS2IP_NM_irx, size_PS2IP_NM_irx, sizeof(nm_args), nm_args, &ret) < 0 || ret < 0 ||
+		    SifExecModuleBuffer(PS2IPS_irx, size_PS2IPS_irx, 0, NULL, &ret) < 0 || ret < 0 || ps2ip_init() < 0) {
+			say("%s\n", "lwIP on the IOP did not start");
+			return -1;
+		}
+	}
+	if (!fixed && ps2ip_getconfig("sm0", &info) >= 0) {
+		info.dhcp_enabled = 1;
+		ps2ip_setconfig(&info);
+		say("%s\n", "waiting for a DHCP lease...");
+		if (wait_for(dhcp_bound) < 0) {
+			say("%s\n", "no DHCP lease");
+			return -1;
+		}
+	}
+#else
 	NetManInit();
 
 	ip4_addr_set_zero(&ip);
@@ -246,16 +306,17 @@ int ps2_init(void)
 	}
 	/* frames short of a cache line the IOP's DMA must not share (src/ps2ip_mtu.c, ps2sdk issue #980) */
 	mtu = ps2ip_set_safe_mtu("sm0");
+#endif
 	ps2ip_getconfig("sm0", &info);
 	{
-		struct ip4_addr *a = (struct ip4_addr *)&info.ipaddr;
+		const unsigned char *a = (const unsigned char *)&info.ipaddr; /* network order in both stacks */
 		char ip[16];
 
 		char list[160] = "";
 		size_t used = 0;
 
 		add_shares();
-		snprintf(ip, sizeof(ip), "%d.%d.%d.%d", ip4_addr1(a), ip4_addr2(a), ip4_addr3(a), ip4_addr4(a));
+		snprintf(ip, sizeof(ip), "%d.%d.%d.%d", a[0], a[1], a[2], a[3]);
 		for (int i = 0; i < smbd_share_count && used < sizeof(list); i++)
 			used += (size_t)snprintf(list + used, sizeof(list) - used, " \\\\%s\\%s", ip, smbd_shares[i].name);
 		say("serving%s\n", list);
@@ -994,6 +1055,22 @@ unsigned long ps2_heap_largest_kb(void)
 	return (unsigned long)(lo >> 10);
 }
 
+#ifdef SMBD_PS2_EXEC
+#include <elf-loader.h>
+
+/* make ps2 PS2_EXEC=1, for testing new builds: reading a file named smbd-exec* (fs.c) runs it in place of
+   this one, so a build uploaded to a share can be started without going to the PS2. ps2sdk's elf-loader
+   has the IOP load it with the drivers loaded here (usb0: and the others), then resets the IOP and jumps
+   to it; the screen's colour shows how far it got (magenta: the file could not be loaded). */
+void ps2_exec(const char *path)
+{
+	smbd_log("running %s", path);
+	sbv_patch_disable_prefix_check();
+	LoadELFFromFile(path, 0, NULL);
+	smbd_log("%s could not be run", path);
+}
+#endif
+
 #ifdef SMBD_PS2_LOGHOST
 /* The log, which on a PS2 has nowhere to go, to a computer: make ps2 PS2_LOGHOST=a.b.c.d (PS2_TRACE=1 to
    log every request too) and read it there with, for example, nc -klu 5140. A line a datagram, the
@@ -1011,12 +1088,7 @@ void ps2_log_udp(const char *line)
 		memset(&to, 0, sizeof(to));
 		to.sin_family = AF_INET;
 		to.sin_port = htons(5140);
-		{
-			struct ip4_addr host;
-
-			dotted(SMBD_PS2_LOGHOST, &host);
-			to.sin_addr.s_addr = host.addr;
-		}
+		to.sin_addr.s_addr = dotted_net(SMBD_PS2_LOGHOST);
 	}
 	n = snprintf(buf, sizeof(buf), "%lu %s\n", (unsigned long)clock() * 1000 / CLOCKS_PER_SEC, line);
 	sendto(fd, buf, (size_t)(n < (int)sizeof(buf) ? n : (int)sizeof(buf) - 1), 0, (struct sockaddr *)&to, sizeof(to));

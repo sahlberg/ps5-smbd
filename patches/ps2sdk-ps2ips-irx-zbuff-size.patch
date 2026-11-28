@@ -1,0 +1,20 @@
+Lets the build set ps2ips.irx's BUFF_SIZE (-DBUFF_SIZE=, tools/build-ps2ip.sh PS2IPS_BUFF_SIZE): how much
+one recv() or send() moves between the EE and lwIP on the IOP. Each is an RPC and a SIF DMA, and at 1 KiB a
+call they took about a millisecond per KiB: reads from the PS2 stopped at about 850 KiB/s. Applies after
+ps2sdk-ps2ips-irx-buffer.patch (the buffer is 64 + BUFF_SIZE).
+
+diff -ru a/iop/tcpip/tcpips/src/ps2ips.c b/iop/tcpip/tcpips/src/ps2ips.c
+--- a/iop/tcpip/tcpips/src/ps2ips.c
++++ b/iop/tcpip/tcpips/src/ps2ips.c
+@@ -37,7 +37,11 @@
+ #define MODNAME	"TCP/IP_Stack_RPC"
+ IRX_ID(MODNAME, 1, 1);
+ 
++/* how much one recv() or send() moves between the EE and lwIP: each is an RPC and a SIF DMA, so 1 KiB
++   a call cost more than the network did. The build can set it (-DBUFF_SIZE=). */
++#ifndef BUFF_SIZE
+ #define BUFF_SIZE	(1024)
++#endif
+ 
+ #define MIN(a, b)	(((a)<(b))?(a):(b))
+ #define RDOWN_64(a)	(((a) >> 6) << 6)

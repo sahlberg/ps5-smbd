@@ -25,18 +25,23 @@ case "$target" in
   host)
     cmake=(cmake -DCMAKE_POSITION_INDEPENDENT_CODE=ON)
     ;;
-  ps2)
-    # in the ps2dev/ps2dev container (make ps2): the EE toolchain
+  ps2|ps2rpc)
+    # in the ps2dev/ps2dev container (make ps2): the EE toolchain; ps2rpc for lwIP on the IOP (PS2RPC: the
+    # sockets through ps2ips, libsmb2_rpc.a)
     [[ -f "${PS2DEV:-}/share/ps2dev.cmake" ]] || { echo "no PS2 toolchain (set PS2DEV, or use the ps2dev/ps2dev image)" >&2; exit 1; }
     cmake=(cmake "-DCMAKE_TOOLCHAIN_FILE=$PS2DEV/share/ps2dev.cmake")
+    [[ "$target" == ps2rpc ]] && { cmake+=(-DPS2RPC=1); lib=libsmb2_rpc.a; }
+    # with lwIP on the IOP, the most a recv()/send() asks ps2ips.irx for (patches/libsmb2-compat-readv-writev.patch)
+    # (through CFLAGS, which cmake puts before the toolchain's CMAKE_C_FLAGS_INIT instead of replacing it)
+    [[ "$target" == ps2rpc && -n "${PS2RPC_IO_MAX:-}" ]] && export CFLAGS="${CFLAGS:-} -DPS2RPC_IO_MAX=$PS2RPC_IO_MAX"
     ;;
   *)
-    echo "usage: $0 ps5|host|ps2" >&2
+    echo "usage: $0 ps5|host|ps2|ps2rpc" >&2
     exit 2
     ;;
 esac
 
-[[ -f "$prefix/lib/libsmb2.a" && -f "$prefix/lib/libdcerpc.a" ]] && exit 0
+[[ -f "$prefix/lib/${lib:-libsmb2.a}" && -f "$prefix/lib/libdcerpc.a" ]] && exit 0
 mkdir -p "$src" "$build"
 archive="$src/libsmb2-$LIBSMB2_COMMIT.tar.gz"
 if [[ ! -f "$archive" ]]; then

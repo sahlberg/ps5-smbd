@@ -1,0 +1,22 @@
+ps2sdk's ps2ips.irx (sockets as RPCs to lwIP on the IOP) receives and sends through lwip_buffer, using up
+to 64 + BUFF_SIZE bytes of it, but it is BUFF_SIZE + 32: a full 1 KiB receive or send at an EE address on a
+cache line wrote up to 32 bytes past it. An SMB server on the EE (ps2-smbd) died on the first large WRITE,
+with a SIF DMA to an address the EE does not have.
+
+diff -ru a/iop/tcpip/tcpips/src/ps2ips.c b/iop/tcpip/tcpips/src/ps2ips.c
+--- a/iop/tcpip/tcpips/src/ps2ips.c
++++ b/iop/tcpip/tcpips/src/ps2ips.c
+@@ -46,7 +46,12 @@
+ static SifRpcServerData_t ps2ips_server;
+ static u8 _rpc_buffer[512 * 4] __attribute__((__aligned__(4)));
+ 
+-static char lwip_buffer[BUFF_SIZE + 32];
++/* do_recv() and do_recvfrom() receive up to BUFF_SIZE bytes at lwip_buffer + 64 - srest (srest 0 to 63),
++   do_send() and do_sendto() fetch up to BUFF_SIZE - malign bytes from the EE to lwip_buffer + 64: either
++   way up to 64 + BUFF_SIZE bytes. With BUFF_SIZE + 32, a full 1 KiB from or to an EE address on a cache
++   line ran 32 bytes past the end and overwrote what followed (the EE then got DMAs to addresses it does
++   not have). */
++static char lwip_buffer[64 + BUFF_SIZE];
+ static rests_pkt rests;
+ 
+ static void do_accept( void * rpcBuffer, int size )

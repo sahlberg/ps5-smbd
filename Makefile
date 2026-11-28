@@ -48,18 +48,44 @@ PS2_IRX  := build/ps2/dev9_irx.c build/ps2/netman_irx.c build/ps2/smap_irx.c bui
 PS2_NETMASK ?= 255.255.255.0
 PS2_NET  := $(if $(PS2_IP),-DSMBD_PS2_IP='"$(PS2_IP)"' -DSMBD_PS2_GW='"$(PS2_GW)"' -DSMBD_PS2_NETMASK='"$(PS2_NETMASK)"')
 # the log to a computer (UDP port 5140): make ps2 PS2_LOGHOST=192.168.1.10 [PS2_TRACE=1: every request too]
-PS2_NET  += $(if $(PS2_LOGHOST),-DSMBD_PS2_LOGHOST='"$(PS2_LOGHOST)"') $(if $(PS2_TRACE),-DSMBD_PS2_TRACE)
+PS2_NET  += $(if $(PS2_LOGHOST),-DSMBD_PS2_LOGHOST='"$(PS2_LOGHOST)"') $(if $(PS2_TRACE),-DSMBD_PS2_TRACE) $(if $(PS2_NOHDD),-DSMBD_PS2_NO_HDD) $(if $(PS2_EXEC),-DSMBD_PS2_EXEC)
+# PS2_NOHDD=1: without the hard drive's drivers (in PCSX2 without a drive image they wait a minute)
+# PS2_EXEC=1 (testing): reading a file named smbd-exec* on a share runs it as the new ps2-smbd, and so does
+# logging in as smbd-exec-NAME (usb0:/smbd-exec-NAME.elf); as smbd-reload, usb0:/ps2-smbd.elf
 # a test build without SMB signing (clients then need SMB 3.0.2 or lower): make ps2 PS2_NOSIGN=1
 PS2_NET  += $(if $(PS2_NOSIGN),-DSMBD_NO_SIGNING)
+# the log appended to a file, for when the network is what fails: PS2_LOGFILE=usb0:/smbd-log.txt
+PS2_NET  += $(if $(PS2_LOGFILE),-DSMBD_PS2_LOGFILE='"$(PS2_LOGFILE)"')
+# lwIP on the IOP instead of the EE (ps2ip-nm.irx and ps2ips.irx; the sockets are RPCs): PS2_IOPSTACK=1
+PS2IPS_IRX ?= .deps/ps2/irx/ps2ips.irx
+# lwIP on the IOP: ours, with a TCP send buffer of PS2IP_NM_SND_SEGS segments (ps2sdk's: 4; at most 44)
+PS2IP_NM_IRX ?= .deps/ps2/irx/ps2ip-nm.irx
+PS2IP_NM_SND_SEGS ?= 32
+# bytes one recv()/send() RPC moves in our ps2ips.irx; with ps2sdk's own (PS2IPS_IRX=...) at most 992 (its bug)
+PS2IPS_BUFF_SIZE ?= 16384
+ifeq ($(origin PS2IPS_IRX),command line)
+PS2RPC_IO_MAX ?= 992
+else
+PS2RPC_IO_MAX ?= $(PS2IPS_BUFF_SIZE)
+endif
+ifneq ($(PS2_IOPSTACK),)
+PS2_NET  += -DSMBD_PS2_IOP_STACK
+PS2_IRX  += build/ps2/ps2ip_nm_irx.c build/ps2/ps2ips_irx.c
+PS2_LIBS := .deps/ps2rpc/lib/libdcerpc.a .deps/ps2rpc/lib/libsmb2_rpc.a .deps/ps2/lib/libps2ips.a
+else
+PS2_LIBS := .deps/ps2/lib/libdcerpc.a .deps/ps2/lib/libsmb2.a -lnetman .deps/ps2/lib/libps2ip.a
+endif
 
 .deps/ps2/lib/libsmb2.a .deps/ps2/lib/libdcerpc.a:
 	tools/build-libsmb2.sh ps2
+.deps/ps2rpc/lib/libsmb2_rpc.a .deps/ps2rpc/lib/libdcerpc.a:
+	PS2RPC_IO_MAX=$(PS2RPC_IO_MAX) tools/build-libsmb2.sh ps2rpc
 
 # the TCP/IP stack with 32 TCP connections, not ps2sdk's 5, receive buffers on cache lines, and
-# ps2ip_set_safe_mtu() (tools/build-ps2ip.sh, src/ps2ip_mtu.c)
+# ps2ip_set_safe_mtu() (tools/build-ps2ip.sh, src/ps2ip_mtu.c); and the EE's side of lwIP on the IOP
 PS2IP_TCP_PCBS ?= 32
-.deps/ps2/lib/libps2ip.a: tools/build-ps2ip.sh src/ps2ip_mtu.c $(wildcard patches/ps2sdk-*.patch)
-	rm -f $@ && PS2IP_TCP_PCBS=$(PS2IP_TCP_PCBS) tools/build-ps2ip.sh
+.deps/ps2/lib/libps2ip.a .deps/ps2/lib/libps2ips.a .deps/ps2/irx/ps2ips.irx .deps/ps2/irx/ps2ip-nm.irx &: tools/build-ps2ip.sh src/ps2ip_mtu.c $(wildcard patches/ps2sdk-*.patch)
+	rm -f .deps/ps2/lib/libps2ip.a .deps/ps2/lib/libps2ips.a .deps/ps2/irx/ps2ips.irx .deps/ps2/irx/ps2ip-nm.irx && PS2IP_TCP_PCBS=$(PS2IP_TCP_PCBS) PS2IPS_BUFF_SIZE=$(PS2IPS_BUFF_SIZE) PS2IP_NM_SND_SEGS=$(PS2IP_NM_SND_SEGS) tools/build-ps2ip.sh
 
 build/ps2/dev9_irx.c: $(PS2SDK)/iop/irx/ps2dev9.irx
 	mkdir -p build/ps2 && bin2c $< $@ DEV9_irx
@@ -91,20 +117,24 @@ build/ps2/ps2hdd_irx.c: $(PS2SDK)/iop/irx/ps2hdd.irx
 	mkdir -p build/ps2 && bin2c $< $@ PS2HDD_irx
 build/ps2/ps2fs_irx.c: $(PS2SDK)/iop/irx/ps2fs.irx
 	mkdir -p build/ps2 && bin2c $< $@ PS2FS_irx
+build/ps2/ps2ip_nm_irx.c: $(PS2IP_NM_IRX)
+	mkdir -p build/ps2 && bin2c $< $@ PS2IP_NM_irx
+build/ps2/ps2ips_irx.c: $(PS2IPS_IRX)
+	mkdir -p build/ps2 && bin2c $< $@ PS2IPS_irx
 
 ps2: $(PS2_ELF)
 
-$(PS2_ELF): .deps/ps2/lib/libsmb2.a .deps/ps2/lib/libdcerpc.a .deps/ps2/lib/libps2ip.a $(PS2_SRCS) $(HDRS) $(PS2_IRX)
+$(PS2_ELF): $(filter .deps/%,$(PS2_LIBS)) $(PS2_SRCS) $(HDRS) $(PS2_IRX)
 	mips64r5900el-ps2-elf-gcc -D_EE -G0 -O2 -Wall -std=gnu11 -DSMBD_VERSION='"$(VERSION)"' -DSMBD_HOST \
 	  -DSMBD_TRACE_FILE='"mc0:/smbd.log"' -DMEMP_NUM_TCP_PCB=$(PS2IP_TCP_PCBS) $(PS2_NET) $(PS2_CFLAGS) \
 	  -Isrc/ps2 -Isrc -I.deps/ps2/include -I$(PS2SDK)/ee/include -I$(PS2SDK)/common/include \
 	  -T$(PS2SDK)/ee/startup/linkfile -L$(PS2SDK)/ee/lib -Wl,-zmax-page-size=128 -Wl,--wrap=stat,--wrap=lstat,--wrap=unlink,--wrap=rmdir,--wrap=rename,--wrap=open,--wrap=mkdir,--wrap=chmod,--wrap=utimes,--wrap=opendir,--wrap=readdir,--wrap=closedir -o $@ $(PS2_SRCS) $(PS2_IRX) \
-	  .deps/ps2/lib/libdcerpc.a .deps/ps2/lib/libsmb2.a -lnetman .deps/ps2/lib/libps2ip.a -lmc -lfileXio -lpatches -ldebug
+	  $(PS2_LIBS) $(if $(PS2_EXEC),-lelf-loader) -lmc -lfileXio -lpatches -ldebug
 
 DOCKER ?= docker
 ps2-docker:
 	$(DOCKER) run --rm -v "$(CURDIR)":/src:z -w /src ps2dev/ps2dev:latest \
-	  sh -c 'apk add -q bash cmake curl make patch python3 && make ps2 PS2_IP=$(PS2_IP) PS2_GW=$(PS2_GW) PS2_NETMASK=$(PS2_NETMASK) PS2_LOGHOST=$(PS2_LOGHOST) PS2_TRACE=$(PS2_TRACE) PS2_NOSIGN=$(PS2_NOSIGN) PS2_CFLAGS="$(PS2_CFLAGS)"'
+	  sh -c 'apk add -q bash cmake curl make patch python3 && make ps2 PS2_IP=$(PS2_IP) PS2_GW=$(PS2_GW) PS2_NETMASK=$(PS2_NETMASK) PS2_LOGHOST=$(PS2_LOGHOST) PS2_TRACE=$(PS2_TRACE) PS2_NOSIGN=$(PS2_NOSIGN) PS2_LOGFILE=$(PS2_LOGFILE) PS2_IOPSTACK=$(PS2_IOPSTACK) PS2_NOHDD=$(PS2_NOHDD) PS2_EXEC=$(PS2_EXEC) $(if $(filter command line,$(origin PS2IPS_IRX)),PS2IPS_IRX=$(PS2IPS_IRX)) PS2IPS_BUFF_SIZE=$(PS2IPS_BUFF_SIZE) PS2IP_NM_SND_SEGS=$(PS2IP_NM_SND_SEGS) $(if $(filter command line,$(origin PS2IP_NM_IRX)),PS2IP_NM_IRX=$(PS2IP_NM_IRX)) PS2_CFLAGS="$(PS2_CFLAGS)"'
 
 deploy: $(ELF)
 	$(PS5_DEPLOY) -h $(PS5_HOST) -p $(PS5_PORT) $(ELF)

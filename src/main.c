@@ -50,6 +50,18 @@ void smbd_log(const char *fmt, ...)
 #ifdef SMBD_PS2_LOGHOST
 	ps2_log_udp(line);
 #endif
+#ifdef SMBD_PS2_LOGFILE
+	{
+		/* make ps2 PS2_LOGFILE=usb0:/smbd-log.txt: each line to a file, without the network. Opened and
+		   closed for every line: the USB drive's FAT driver writes a file's size only when it is closed. */
+		FILE *log_file = fopen(SMBD_PS2_LOGFILE, "a");
+
+		if (log_file) {
+			fprintf(log_file, "%lu %s\n", (unsigned long)clock() * 1000 / CLOCKS_PER_SEC, line);
+			fclose(log_file);
+		}
+	}
+#endif
 }
 
 static void on_error(struct smb2_context *smb2, const char *text)

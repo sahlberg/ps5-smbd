@@ -14,14 +14,19 @@ PS2SDK_SHA256=33a013a023dfddf269cd9d125a9ee2a90faabe4b0153a00f5b9b4e95765ad033
 LWIP_TAG=STABLE-2_2_1_RELEASE                            # ps2sdk's download_dependencies.sh
 LWIP_SHA256=ce0b7461c0ad9602c376f0bf07c5eb7253b48c7bf66f011c6bf3e2a96731c539
 PS2IP_TCP_PCBS="${PS2IP_TCP_PCBS:-32}"
+PS2IPS_BUFF_SIZE="${PS2IPS_BUFF_SIZE:-16384}"  # ps2ips.irx: bytes a recv()/send() RPC moves (ps2sdk's: 1024)
+PS2IP_NM_SND_SEGS="${PS2IP_NM_SND_SEGS:-32}"   # ps2ip-nm.irx: TCP send buffer, in segments (ps2sdk's: 4; at most 44, lwIP keeps it in 16 bits)
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
 src="$root/.deps/src"
 build="$root/.deps/build-ps2ip"
 out="$root/.deps/ps2/lib/libps2ip.a"
+out_ips="$root/.deps/ps2/lib/libps2ips.a"
+out_irx="$root/.deps/ps2/irx/ps2ips.irx"
+out_nm="$root/.deps/ps2/irx/ps2ip-nm.irx"
 
 [[ -n "${PS2SDK:-}" && -d "$PS2SDK/ee" ]] || { echo "no PS2SDK (use the ps2dev/ps2dev image)" >&2; exit 1; }
-[[ -f "$out" ]] && exit 0
+[[ -f "$out" && -f "$out_ips" && -f "$out_irx" && -f "$out_nm" ]] && exit 0
 
 fetch() { # file url sha256
   if [[ ! -f "$src/$1" ]]; then
@@ -62,3 +67,30 @@ mips64r5900el-ps2-elf-gcc -D_EE -O2 -G0 -Wall -DLWIP_NOASSERT -DLWIP_COMPAT_MUTE
   -c "$root/src/ps2ip_mtu.c" -o "$build/ps2ip_mtu.o"
 mips64r5900el-ps2-elf-ar rs "$out" "$build/ps2ip_mtu.o" 2>/dev/null
 echo "libps2ip ${PS2SDK_COMMIT:0:8} (lwIP $LWIP_TAG) with $PS2IP_TCP_PCBS TCP connections in $out"
+
+# and libps2ips.a, the EE's sockets as RPCs to lwIP on the IOP (make ps2 PS2_IOPSTACK=1), from the same
+# sources with their fixes (patches/ps2sdk-ps2ips-receive.patch). Built with ps2sdk's own flags: its
+# select() packs fd sets for MEMP_NUM_NETCONN as the image's ps2ips.irx has it.
+make -C "$sdk/ee/rpc/tcpips" PS2SDKSRC="$sdk" >/dev/null
+lib="$(find "$sdk/ee/rpc/tcpips" -name libps2ips.a | head -1)"
+[[ -n "$lib" ]] || { echo "libps2ips.a not built" >&2; exit 1; }
+cp "$lib" "$out_ips"
+echo "libps2ips ${PS2SDK_COMMIT:0:8} in $out_ips"
+# and its IOP side, ps2ips.irx (patches/ps2sdk-ps2ips-irx-buffer.patch), against the image's ps2ip-nm.irx;
+# with the image's srxfixup, which ps2sdk's rules would otherwise build with a host compiler
+mkdir -p "$sdk/tools/srxfixup/bin"
+cp "$PS2SDK/bin/srxfixup" "$sdk/tools/srxfixup/bin/srxfixup"
+IOP_CFLAGS="-DBUFF_SIZE=$PS2IPS_BUFF_SIZE" make -C "$sdk/iop/tcpip/tcpips" PS2SDKSRC="$sdk" >/dev/null
+irx="$(find "$sdk/iop/tcpip/tcpips" -name ps2ips.irx | head -1)"
+[[ -n "$irx" ]] || { echo "ps2ips.irx not built" >&2; exit 1; }
+mkdir -p "$(dirname "$out_irx")"
+cp "$irx" "$out_irx"
+echo "ps2ips.irx ${PS2SDK_COMMIT:0:8} (BUFF_SIZE $PS2IPS_BUFF_SIZE) in $out_irx"
+# and lwIP on the IOP itself, ps2ip-nm.irx, with a larger TCP send buffer (patches/ps2sdk-ps2ip-nm-snd-buf.patch;
+# lwIP queues up to 4 segments per TCP_MSS of it, MEMP_NUM_TCP_SEG has to hold them)
+IOP_CFLAGS="-DTCP_SND_BUF=$((1460 * PS2IP_NM_SND_SEGS)) -DMEMP_NUM_TCP_SEG=$((4 * PS2IP_NM_SND_SEGS))" \
+  make -C "$sdk/iop/tcpip/tcpip-netman" PS2SDKSRC="$sdk" >/dev/null
+nm_irx="$(find "$sdk/iop/tcpip/tcpip-netman" -name ps2ip-nm.irx | head -1)"
+[[ -n "$nm_irx" ]] || { echo "ps2ip-nm.irx not built" >&2; exit 1; }
+cp "$nm_irx" "$out_nm"
+echo "ps2ip-nm.irx ${PS2SDK_COMMIT:0:8} (TCP_SND_BUF $PS2IP_NM_SND_SEGS segments) in $out_nm"
