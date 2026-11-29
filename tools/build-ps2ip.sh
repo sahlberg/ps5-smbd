@@ -29,9 +29,10 @@ out_nm="$root/.deps/ps2/irx/ps2ip-nm.irx"
 out_smap="$root/.deps/ps2/irx/smap.irx"
 out_netman="$root/.deps/ps2/irx/netman.irx"
 out_dev9="$root/.deps/ps2/irx/ps2dev9.irx"
+out_ata="$root/.deps/ps2/irx/ata_bd.irx"
 
 [[ -n "${PS2SDK:-}" && -d "$PS2SDK/ee" ]] || { echo "no PS2SDK (use the ps2dev/ps2dev image)" >&2; exit 1; }
-[[ -f "$out" && -f "$out_ips" && -f "$out_irx" && -f "$out_nm" && -f "$out_smap" && -f "$out_netman" && -f "$out_dev9" ]] && exit 0
+[[ -f "$out" && -f "$out_ips" && -f "$out_irx" && -f "$out_nm" && -f "$out_smap" && -f "$out_netman" && -f "$out_dev9" && -f "$out_ata" ]] && exit 0
 
 fetch() { # file url sha256
   if [[ ! -f "$src/$1" ]]; then
@@ -102,17 +103,21 @@ nm_irx="$(find "$sdk/iop/tcpip/tcpip-netman" -name ps2ip-nm.irx | head -1)"
 cp "$nm_irx" "$out_nm"
 echo "ps2ip-nm.irx ${PS2SDK_COMMIT:0:8} (TCP_SND_BUF $PS2IP_NM_SND_SEGS segments, TCP_WND $PS2IP_NM_TCP_WND, $PS2IP_NM_POOL pbufs) in $out_nm"
 
-# and the SMAP driver with netman and the DEV9 driver, from the same sources and with their changes
-# (patches/ps2sdk-smap-*.patch, ps2sdk-dev9-*.patch): what ps2ip-nm.irx sends through, in the builds with lwIP
-# on the IOP (SMAP's direct Tx DMA takes dev9's DMA lock, which the hard drive's ATA DMA waits on)
+# and the SMAP driver with netman, the DEV9 driver and the ATA driver, from the same sources and with their
+# changes (patches/ps2sdk-smap-*.patch, ps2sdk-dev9-*.patch, ps2sdk-atad-*.patch): what ps2ip-nm.irx sends
+# through, in the builds with lwIP on the IOP (SMAP's direct Tx DMA takes dev9's DMA lock, which the hard drive's
+# ATA DMA waits on; ps2ips drives the hard drive without waiting)
 make -C "$sdk/iop/dev9/dev9" PS2SDKSRC="$sdk" >/dev/null
+make -C "$sdk/iop/dev9/ata_bd" PS2SDKSRC="$sdk" >/dev/null
 make -C "$sdk/iop/network/netman" PS2SDKSRC="$sdk" >/dev/null
 make -C "$sdk/iop/network/smap" PS2SDKSRC="$sdk" >/dev/null
 smap_irx="$(find "$sdk/iop/network/smap" -name smap.irx | head -1)"
 netman_irx="$(find "$sdk/iop/network/netman" -name netman.irx | head -1)"
 dev9_irx="$(find "$sdk/iop/dev9/dev9" -name ps2dev9.irx | head -1)"
-[[ -n "$smap_irx" && -n "$netman_irx" && -n "$dev9_irx" ]] || { echo "smap.irx, netman.irx or ps2dev9.irx not built" >&2; exit 1; }
+ata_irx="$(find "$sdk/iop/dev9/ata_bd" -name ata_bd.irx | head -1)"
+[[ -n "$smap_irx" && -n "$netman_irx" && -n "$dev9_irx" && -n "$ata_irx" ]] || { echo "smap.irx, netman.irx, ps2dev9.irx or ata_bd.irx not built" >&2; exit 1; }
 cp "$smap_irx" "$out_smap"
 cp "$netman_irx" "$out_netman"
 cp "$dev9_irx" "$out_dev9"
-echo "smap.irx, netman.irx and ps2dev9.irx ${PS2SDK_COMMIT:0:8} in $(dirname "$out_smap")"
+cp "$ata_irx" "$out_ata"
+echo "smap.irx, netman.irx, ps2dev9.irx and ata_bd.irx ${PS2SDK_COMMIT:0:8} in $(dirname "$out_smap")"

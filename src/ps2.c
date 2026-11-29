@@ -1281,27 +1281,95 @@ int ps2_offload_register(int sock, const uint8_t file_id[16], uint64_t session_i
 struct offload_bench {
 	uint32_t state, step, size;
 	int32_t error;
-	uint32_t chunk[4], us[8], cpu_ns[6];
+	uint32_t chunk[4], us[8], cpu_ns[6], nb_us;
+	int32_t nb_status;
+	uint32_t nb_phase, nb_count;
 	char dir[200];
 };
+
+/* The test's progress on the screen, read straight from the IOP's memory (the EE sees it at 0xbc000000): if the
+   IOP hangs, the last line says where. */
+static volatile uint32_t bench_iop;
+static int bench_watching;
+static unsigned char bench_watch_stack[16384] __attribute__((aligned(16)));
+extern void *_gp;
+
+static void bench_watch(void *arg)
+{
+	uint32_t last_step = ~0u, last_phase = ~0u, ticks = 0;
+
+	(void)arg;
+	for (;;) {
+		volatile const struct offload_bench *b = (volatile const struct offload_bench *)(0xbc000000u | bench_iop);
+		uint32_t state, step, phase, count;
+		char line[96];
+
+		/* the IOP's memory is in kernel space: a user-mode read is an address error (PCSX2 lets it pass) */
+		{
+			u32 user = (get_mips_cop_reg(0, COP0_REG_Status) >> 3) & 3;
+
+			DI();
+			ee_kmode_enter();
+			state = b->state;
+			step = b->step;
+			phase = b->nb_phase;
+			count = b->nb_count;
+			if (user)
+				ee_kmode_exit();
+			EI();
+		}
+
+		if (step != last_step || phase != last_phase || (phase >= 2 && ++ticks % 5 == 0)) {
+			snprintf(line, sizeof(line), "drive test: %lu passes done, ATA phase %lu, %lu sectors",
+			         (unsigned long)step, (unsigned long)phase, (unsigned long)count);
+			say("%s\n", line);
+			last_step = step;
+			last_phase = phase;
+		}
+		if (state == 2) {
+			say("%s\n", "drive test done");
+			break;
+		}
+		sleep_1s();
+	}
+	bench_watching = 0;
+	ExitDeleteThread();
+}
 
 void ps2_bench_start(const char *path)
 {
 	struct offload_bench b;
 	char pfs[256], part[48];
-	const char *slash;
+	const char *slash, *base = strrchr(path, '/');
 
 	memset(&b, 0, sizeof(b));
+	/* smbd-bench-nb*: the non-blocking ATA pass too */
+	b.nb_phase = (base != NULL && !strncasecmp(base + 1, "smbd-bench-nb", 13)) ? 1 : 0;
 	if (!strncmp(path, "hdd", 3) && hdd_path(path, pfs, sizeof(pfs), part, sizeof(part), 1) == HDD_PATH)
 		path = pfs;
 	slash = strrchr(path, '/');
 	if (slash == NULL || (size_t)(slash - path) >= sizeof(b.dir))
 		return;
 	memcpy(b.dir, path, (size_t)(slash - path));
-	if (ps2ip_offload(OFFLOAD_OP_BENCH, 0, &b, sizeof(b)) < 0)
+	if (ps2ip_offload(OFFLOAD_OP_BENCH, 0, &b, sizeof(b)) < 0) {
 		smbd_log("drive test: not started (one runs already)");
-	else
-		smbd_log("drive test started in %s", b.dir);
+		return;
+	}
+	bench_iop = *(uint32_t *)(void *)&b;	/* the IOP's struct, answered in place */
+	smbd_log("drive test started");
+	if (0 && !bench_watching && bench_iop != 0) {	/* the watcher off for now: under test (IOP hangs) */
+		ee_thread_t th;
+		int tid;
+
+		memset(&th, 0, sizeof(th));
+		th.func = (void *)bench_watch;
+		th.stack = bench_watch_stack;
+		th.stack_size = sizeof(bench_watch_stack);
+		th.gp_reg = &_gp;
+		th.initial_priority = 16;
+		if ((tid = CreateThread(&th)) >= 0 && StartThread(tid, NULL) >= 0)
+			bench_watching = 1;
+	}
 }
 
 void ps2_bench_text(unsigned char *buf, size_t len, unsigned long long offset)
@@ -1329,6 +1397,15 @@ void ps2_bench_text(unsigned char *buf, size_t len, unsigned long long offset)
 					                         what[k], (unsigned long)(b.chunk[c] >> 10),
 					                         (unsigned long)((unsigned long long)b.size * 1000000 / 1024 / us));
 			}
+		if (b.nb_us && used < sizeof(text))
+			used += (size_t)snprintf(text + used, sizeof(text) - used,
+			                         "read  %4lu KiB commands, own ATA steps (no waiting): %6lu kB/s, data %s\n",
+			                         (unsigned long)(b.chunk[1] >> 10),
+			                         (unsigned long)((unsigned long long)b.size * 1000000 / 1024 / b.nb_us),
+			                         b.nb_status == 1 ? "matches" : "DIFFERS");
+		else if (b.state == 2 && b.nb_status < 0 && used < sizeof(text))
+			used += (size_t)snprintf(text + used, sizeof(text) - used, "own ATA steps: error %ld\n",
+			                         (long)b.nb_status);
 		if (b.cpu_ns[1] && used < sizeof(text))
 			used += (size_t)snprintf(text + used, sizeof(text) - used,
 			                         "IOP, ns each: semaphore signal+wait %lu, thread ping-pong (2 switches) %lu, "

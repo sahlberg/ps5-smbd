@@ -31,7 +31,7 @@ Applies after the other ps2sdk-ps2ips-* patches.
 diff -ruN a/common/include/ps2ip_rpc.h b/common/include/ps2ip_rpc.h
 --- a/common/include/ps2ip_rpc.h
 +++ b/common/include/ps2ip_rpc.h
-@@ -46,6 +46,61 @@
+@@ -46,6 +46,66 @@
      PS2IPS_ID_COUNT
  };
  
@@ -58,6 +58,11 @@ diff -ruN a/common/include/ps2ip_rpc.h b/common/include/ps2ip_rpc.h
 +    u32 us[8];          /* write passes, then read passes */
 +    u32 cpu_ns[6];      /* ns: sema signal+wait (no switch), thread ping-pong (2 switches), DelayThread(100),
 +                           GetSystemTime+SysClock2USec, CpuSuspendIntr+CpuResumeIntr, 32 KiB memcpy */
++    u32 nb_us;          /* the file read through its sectors with atad's non-blocking steps (ata_nb_*), us */
++    s32 nb_status;      /* 1 its data matches, 0 not run (not an ATA drive), < 0 an error, 2 the data differs */
++    u32 nb_phase;       /* asked for: the non-blocking pass wanted (1); then where it is (for a hang: the EE reads
++                           it from the IOP's memory; OFFLOAD_OP_BENCH answers this struct's IOP address in arg) */
++    u32 nb_count;       /* sectors moved so far by it */
 +    char dir[200];
 +} offload_bench;
 +#define OFFLOAD_OP_BULK		5	/* ps2ip-nm's bulk path: arg becomes its counters (12 u32), or with arg's first u32
@@ -241,7 +246,7 @@ diff -ruN a/iop/tcpip/tcpips/src/imports.lst b/iop/tcpip/tcpips/src/imports.lst
  I_ps2ip_setconfig
  #ifdef PS2IP_DNS
  I_lwip_gethostbyname
-@@ -57,3 +64,26 @@
+@@ -57,3 +64,31 @@
  I_dns_getserver
  #endif
  ps2ip_IMPORTS_end
@@ -252,6 +257,7 @@ diff -ruN a/iop/tcpip/tcpips/src/imports.lst b/iop/tcpip/tcpips/src/imports.lst
 +I_iomanX_read
 +I_iomanX_write
 +I_iomanX_remove
++I_iomanX_ioctl2
 +I_iomanX_lseek64
 +I_iomanX_lseek
 +iomanX_IMPORTS_end
@@ -268,10 +274,14 @@ diff -ruN a/iop/tcpip/tcpips/src/imports.lst b/iop/tcpip/tcpips/src/imports.lst
 +I_WaitSema
 +I_SignalSema
 +thsemap_IMPORTS_end
++
++loadcore_IMPORTS_start
++I_QueryLibraryEntryTable
++loadcore_IMPORTS_end
 diff -ruN a/iop/tcpip/tcpips/src/iomanx_min.h b/iop/tcpip/tcpips/src/iomanx_min.h
 --- a/iop/tcpip/tcpips/src/iomanx_min.h
 +++ b/iop/tcpip/tcpips/src/iomanx_min.h
-@@ -0,0 +1,27 @@
+@@ -0,0 +1,29 @@
 +/* The two iomanX calls offload.c needs, without iomanX.h: its inline read()/write()/close() would clash
 +   with lwIP's socket names. */
 +#ifndef IOMANX_MIN_H
@@ -285,6 +295,7 @@ diff -ruN a/iop/tcpip/tcpips/src/iomanx_min.h b/iop/tcpip/tcpips/src/iomanx_min.
 +extern int iomanX_read(int fd, void *ptr, int size);
 +extern int iomanX_write(int fd, void *ptr, int size);
 +extern int iomanX_remove(const char *name);
++extern int iomanX_ioctl2(int fd, int cmd, void *arg, unsigned int arglen, void *buf, unsigned int buflen);
 +extern s64 iomanX_lseek64(int fd, s64 offset, int whence);
 +extern int iomanX_lseek(int fd, int offset, int whence);
 +
@@ -295,6 +306,7 @@ diff -ruN a/iop/tcpip/tcpips/src/iomanx_min.h b/iop/tcpip/tcpips/src/iomanx_min.
 +#define I_iomanX_read DECLARE_IMPORT(6, iomanX_read)
 +#define I_iomanX_write DECLARE_IMPORT(7, iomanX_write)
 +#define I_iomanX_remove DECLARE_IMPORT(10, iomanX_remove)
++#define I_iomanX_ioctl2 DECLARE_IMPORT(34, iomanX_ioctl2)
 +#define I_iomanX_lseek64 DECLARE_IMPORT(30, iomanX_lseek64)
 +#define I_iomanX_lseek DECLARE_IMPORT(8, iomanX_lseek)
 +
@@ -302,7 +314,14 @@ diff -ruN a/iop/tcpip/tcpips/src/iomanx_min.h b/iop/tcpip/tcpips/src/iomanx_min.
 diff -ruN a/iop/tcpip/tcpips/src/irx_imports.h b/iop/tcpip/tcpips/src/irx_imports.h
 --- a/iop/tcpip/tcpips/src/irx_imports.h
 +++ b/iop/tcpip/tcpips/src/irx_imports.h
-@@ -23,5 +23,9 @@
+@@ -17,11 +17,16 @@
+ 
+ /* Please keep these in alphabetical order!  */
+ #include "intrman.h"
++#include "loadcore.h"
+ #include "ps2ip.h"
+ #include "sifcmd.h"
+ #include "sifman.h"
  #include "stdio.h"
  #include "sysclib.h"
  #include "thbase.h"
@@ -315,7 +334,7 @@ diff -ruN a/iop/tcpip/tcpips/src/irx_imports.h b/iop/tcpip/tcpips/src/irx_import
 diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 --- a/iop/tcpip/tcpips/src/offload.c
 +++ b/iop/tcpip/tcpips/src/offload.c
-@@ -0,0 +1,1699 @@
+@@ -0,0 +1,1931 @@
 +/*
 + * ps2-smbd's SMB2 offload (not in ps2sdk). For a socket the EE has enabled, ps2ips reads the TCP stream
 + * itself and splits it into SMB2 PDUs (a 4-byte length, the 64-byte header, the command's fixed part).
@@ -339,6 +358,7 @@ diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 +#include <thbase.h>
 +#include <thsemap.h>
 +#include <intrman.h>
++#include <loadcore.h>
 +#include <ps2ip.h>
 +#include <ps2ip_rpc.h>
 +#include "iomanx_min.h"
@@ -1006,6 +1026,162 @@ diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 +	return sec * 1000000 + usec;
 +}
 +
++/* the drive test's trail on the USB stick (its own controller, no DEV9): rewritten whole at each stage, so that
++   after an IOP hang it shows the last stage reached */
++static char Trail[3072];
++static int TrailLen;
++
++static void trail_hex(char *p, u32 v)
++{
++	int i;
++
++	for (i = 7; i >= 0; i--, v >>= 4)
++		p[i] = "0123456789abcdef"[v & 15];
++}
++
++static void trail(const char *what, u32 a, u32 b)
++{
++	int n = 0, fd;
++
++	while (what[n])
++		n++;
++	if (TrailLen + n + 20 > (int)sizeof(Trail))
++		TrailLen = 0;
++	memcpy(Trail + TrailLen, what, n);
++	TrailLen += n;
++	Trail[TrailLen++] = ' ';
++	trail_hex(Trail + TrailLen, a);
++	TrailLen += 8;
++	Trail[TrailLen++] = ' ';
++	trail_hex(Trail + TrailLen, b);
++	TrailLen += 8;
++	Trail[TrailLen++] = '\n';
++	if ((fd = iomanX_open("usb0:/smbd-bench-log.txt", 2 | 0x200 | 0x400, 0666)) >= 0) {
++		iomanX_write(fd, Trail, TrailLen);
++		iomanX_close(fd);
++	}
++}
++
++/* ---- the hard drive driven without waiting: atad's ata_nb_*() (our ata_bd.irx), found at run time (a slim has
++   no ATA driver) ---- */
++typedef int (*ata_nb_start_t)(int device, u64 lba, u32 nsectors, int dir);
++typedef int (*ata_nb_step_t)(void *buf, u32 max);
++typedef int (*ata_nb_finish_t)(void);
++static ata_nb_start_t AtaNbStart;
++static ata_nb_step_t AtaNbStep;
++static ata_nb_finish_t AtaNbFinish;
++
++static int ata_nb_find(void)
++{
++	iop_library_t lib;
++	void **exports;
++
++	if (AtaNbStart != NULL)
++		return 0;
++	memset(&lib, 0, sizeof(lib));
++	memcpy(lib.name, "atad", 5);
++	lib.version = 0x103;
++	if ((exports = QueryLibraryEntryTable(&lib)) == NULL)
++		return -1;
++	AtaNbStart = (ata_nb_start_t)exports[20];
++	AtaNbStep = (ata_nb_step_t)exports[21];
++	AtaNbFinish = (ata_nb_finish_t)exports[22];
++	return 0;
++}
++
++/* a file's place on its drive (bdmfs_fatfs' USBMASS_IOCTL_GET_FRAGLIST): absolute sectors */
++struct frag {
++	u64 sector;
++	u32 count;
++} __attribute__((packed));
++#define FRAGS_MAX		32
++#define IOCTL_GET_DRIVERNAME	0x0003
++#define IOCTL_GET_FRAGLIST	0x0005
++#define IOCTL_GET_DEVNR		0x0006
++
++/* fd's fragments on an ATA drive: how many (frags[] holds up to FRAGS_MAX), with *dev the drive; -1 otherwise */
++static int file_frags(int fd, struct frag *frags, int *dev)
++{
++	char name[8];
++	u32 nr = 0;
++	int n;
++
++	memset(name, 0, sizeof(name));
++	if (iomanX_ioctl2(fd, IOCTL_GET_DRIVERNAME, NULL, 0, name, sizeof(name) - 1) < 0 || name[0] != 'a' ||
++	    name[1] != 't' || name[2] != 'a' || iomanX_ioctl2(fd, IOCTL_GET_DEVNR, NULL, 0, &nr, sizeof(nr)) < 0)
++		return -1;
++	n = iomanX_ioctl2(fd, IOCTL_GET_FRAGLIST, NULL, 0, frags, sizeof(struct frag) * FRAGS_MAX);
++	if (n <= 0 || n > FRAGS_MAX)
++		return -1;
++	*dev = (int)nr;
++	return n;
++}
++
++/* the first size bytes of fragments into buf, chunk bytes at a time (whole sectors), by ata_nb_*(): 0 or < 0;
++   the file offset of the last command's data, now at buf, in NbLastAt */
++static u32 NbLastAt, NbCmds;
++#define NB_SPINS_MAX		500000		/* polls without progress: seconds, then give up */
++
++static int nb_read(int dev, const struct frag *frags, int nfrags, u8 *buf, u32 chunk, u32 size)
++{
++	u32 done = 0;
++	int f;
++
++	for (f = 0; f < nfrags && done < size; f++) {
++		u64 lba = frags[f].sector;
++		u32 left = frags[f].count;
++
++		while (left > 0 && done < size) {
++			u32 n = MIN(left, chunk / 512), got = 0, spins;
++			int r;
++
++			Bench.nb_phase = 4;	/* starting a command */
++			r = AtaNbStart(dev, lba, n, 0);
++
++			NbLastAt = done;
++
++			if (r <= 0)
++				return r < 0 ? r : -1;
++			n = (u32)r;
++			Bench.nb_phase = 2;	/* moving sectors */
++			for (spins = 0; got < n; spins++) {
++				if ((r = AtaNbStep(buf + got * 512, 31)) < 0) {
++					trail("step error", (u32)r, got);
++					return r;
++				}
++				got += (u32)r;
++				Bench.nb_count += (u32)r;
++				if (r > 0) {
++					spins = 0;
++				} else {
++					volatile int d;
++
++					for (d = 0; d < 40; d++)	/* a few us between polls of the SPEED chip */
++						;
++				}
++				if (r == 0 && spins > NB_SPINS_MAX) {
++					trail("step timeout got", got, n);
++					return -1000;	/* no sectors came */
++				}
++			}
++			Bench.nb_phase = 3;	/* waiting for the command's end */
++			for (spins = 0; (r = AtaNbFinish()) == 0; spins++)
++				if (spins > NB_SPINS_MAX) {
++					trail("finish timeout", 0, 0);
++					return -1001;
++				}
++			NbCmds++;
++			if (r < 0)
++				return r;
++			Bench.nb_phase = 1;	/* between commands */
++			lba += n;
++			left -= n;
++			done += n * 512;
++		}
++	}
++	return done >= size ? 0 : -1;
++}
++
 +static int bench_pass(const char *path, int write, u8 *buf, u32 chunk, u32 size, u32 *us)
 +{
 +	iop_sys_clock_t t0, t1;
@@ -1027,6 +1203,8 @@ diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 +	return 0;
 +}
 +
++static void bench_nb(const char *path, u8 *buf);
++
 +static void BenchThread(void *arg)
 +{
 +	(void)arg;
@@ -1037,7 +1215,10 @@ diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 +		int i, k, r = 0;
 +
 +		WaitSema(BenchSema);
++		TrailLen = 0;
++		trail("bench start", Bench.size, Bench.nb_phase);
 +		bench_cpu();
++		trail("cpu done", 0, 0);
 +		for (i = 0; i < 4; i++)
 +			if (Bench.chunk[i] > max)
 +				max = Bench.chunk[i];
@@ -1061,19 +1242,87 @@ diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 +		} else {
 +			for (i = 0; i < (int)max; i++)
 +				buf[i] = (u8)(i * 7);
-+			for (k = 0; k < 2 && r == 0; k++)	/* writes, then reads */
++			for (k = 0; k < 2 && r == 0; k++) {	/* writes, then (after the non-blocking pass) reads */
++				if (k == 1 && Bench.nb_phase == 1) {
++					trail("nb pass", 0, 0);
++					bench_nb(path, buf);
++					trail("nb pass done", (u32)Bench.nb_status, Bench.nb_us);
++				}
 +				for (i = 0; i < 4 && r == 0; i++) {
 +					if (Bench.chunk[i] == 0)
 +						continue;
++					trail(k == 0 ? "write pass" : "read pass", Bench.chunk[i], 0);
 +					r = bench_pass(path, k == 0, buf, Bench.chunk[i], Bench.size, &Bench.us[k * 4 + i]);
++					trail("pass done", (u32)r, 0);
 +					if (r < 0)
 +						Bench.error = r;
 +					Bench.step++;
 +				}
++			}
 +			iomanX_remove(path);
 +			FreeSysMemory(buf);
 +		}
 +		Bench.state = 2;
++	}
++}
++
++/* the bench file through its sectors, atad driven without waiting; the last command's data checked */
++static void bench_nb(const char *path, u8 *buf)
++{
++	struct frag frags[FRAGS_MAX];
++	iop_sys_clock_t t0, t1;
++	int fd, dev = 0, nfrags = -1, rr;
++
++	if (Bench.chunk[1] == 0 || ata_nb_find() < 0)
++		return;
++	if ((fd = iomanX_open(path, 1)) >= 0) {
++		nfrags = file_frags(fd, frags, &dev);
++		iomanX_close(fd);
++	}
++	trail("frags/dev", (u32)nfrags, (u32)dev);
++	if (nfrags <= 0) {
++		Bench.nb_status = 0;
++		return;
++	}
++	trail("frag0 lba/count", (u32)frags[0].sector, frags[0].count);
++	/* small first: 1, 8, 31 and 256 sectors, each its own command */
++	{
++		static const u32 sizes[4] = { 512, 8 * 512, 31 * 512, 256 * 512 };
++		int z;
++
++		for (z = 0; z < 4; z++) {
++			NbCmds = 0;
++			trail("small read bytes", sizes[z], 0);
++			if ((rr = nb_read(dev, frags, nfrags, buf, sizes[z], sizes[z])) < 0) {
++				trail("small read failed", (u32)rr, sizes[z]);
++				Bench.nb_status = rr;
++				return;
++			}
++		}
++	}
++	trail("full read", Bench.size, Bench.chunk[1]);
++	NbCmds = 0;
++	GetSystemTime(&t0);
++	rr = nb_read(dev, frags, nfrags, buf, Bench.chunk[1], Bench.size);
++	trail("full read done", (u32)rr, 0);
++	GetSystemTime(&t1);
++	Bench.nb_phase = 5;	/* done */
++	if (rr < 0) {
++		Bench.nb_status = rr;
++		return;
++	}
++	Bench.nb_us = bench_us(&t0, &t1);
++	Bench.nb_status = 1;
++	if ((fd = iomanX_open(path, 1)) >= 0) {
++		u8 *chk = AllocSysMemory(0, 4096, NULL);
++		u32 at = NbLastAt;
++
++		if (chk != NULL) {
++			if (file_seek(fd, at, 0) == (s64)at && iomanX_read(fd, chk, 4096) == 4096 && differ(chk, buf, 4096))
++				Bench.nb_status = 2;
++			FreeSysMemory(chk);
++		}
++		iomanX_close(fd);
 +	}
 +}
 +
@@ -1099,6 +1348,7 @@ diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 +	}
 +	memset(&Bench, 0, sizeof(Bench));
 +	memcpy(Bench.dir, a->dir, sizeof(Bench.dir));
++	Bench.nb_phase = a->nb_phase == 1 ? 1 : 0;
 +	Bench.dir[sizeof(Bench.dir) - 1] = 0;
 +	Bench.size = a->size ? a->size : 64 * 1024 * 1024;
 +	Bench.chunk[0] = 32 * 1024;
@@ -1993,6 +2243,7 @@ diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 +		break;
 +	case OFFLOAD_OP_BENCH:
 +		result = bench_start((const offload_bench *)pkt->arg);
++		*(u32 *)pkt->arg = (u32)&Bench;	/* where it is, for the EE to watch even if the IOP hangs */
 +		break;
 +	case OFFLOAD_OP_BENCH_RESULT:
 +		memcpy(pkt->arg, &Bench, sizeof(Bench));

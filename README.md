@@ -58,8 +58,9 @@ Build options besides the address:
   to time the network alone in either direction. A file named `smbd-memlog*` (64 KiB, say) reads back as the
   newest part of the log, which is also kept in memory. With `PS2_OFFLOAD`, writing a file named `smbd-bench*`
   starts a test of the drive it is on, on the IOP without the network (a 64 MiB file in its folder written and
-  read in 32, 128 and 256 KiB requests, and what a thread switch and the like cost); reading the file (1 KiB or
-  more) gives the results.
+  read in 32, 128 and 256 KiB requests, and what a thread switch and the like cost; `smbd-bench-nb*` also reads it
+  through its sectors with the ATA driver's non-blocking steps, leaving a trail in `usb0:/smbd-bench-log.txt`);
+  reading the file (1 KiB or more) gives the results.
 - `PS2_NOHDD=1` leaves out the hard drive's drivers (in PCSX2 without a drive image they wait a minute),
   `PS2_LOGFILE=usb0:/smbd-log.txt` writes the log to a file.
 
