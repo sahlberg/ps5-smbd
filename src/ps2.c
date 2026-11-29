@@ -1920,7 +1920,7 @@ int ps2_offload_setsize(int sock, const uint8_t file_id[16], uint64_t size)
 void ps2_offload_unregister(int sock, const uint8_t file_id[16])
 {
 	uint8_t arg[16];
-	uint32_t st[28] = { 0 }, b[54] = { 0 }; /* ps2ips' offload_stats; ps2ip-nm's bulk counters, the SMAP driver's timing */
+	uint32_t st[28] = { 0 }, b[55] = { 0 }; /* ps2ips' offload_stats; ps2ip-nm's bulk counters, the SMAP driver's timing */
 	int s = ps2sdk_get_iop_fd(sock);
 
 	if (sums_open_files > 0)
@@ -1976,10 +1976,10 @@ void ps2_offload_unregister(int sock, const uint8_t file_id[16])
 		                               b[43] == 3 ? "neither" : "not tried", (unsigned long)b[44]);
 	if (smbd_trace && b[52] != 0 && b[51] != 0)
 		smbd_log("bulk receive time, ms: frames' headers %lu, their data %lu, the sink and window %lu, freeing them %lu, "
-		         "ACKs %lu, sleeping with nothing there %lu; the loop whole %lu; %lu frames in %lu looks",
+		         "ACKs %lu, sleeping with nothing there %lu; the loop whole %lu; %lu frames in %lu looks, %lu in one DMA",
 		         (unsigned long)(b[45] / 2304), (unsigned long)(b[46] / 2304), (unsigned long)(b[47] / 2304),
 		         (unsigned long)(b[48] / 2304), (unsigned long)(b[49] / 2304), (unsigned long)(b[50] / 2304),
-		         (unsigned long)(b[51] / 2304), (unsigned long)b[52], (unsigned long)b[53]);
+		         (unsigned long)(b[51] / 2304), (unsigned long)b[52], (unsigned long)b[53], (unsigned long)b[54]);
 	if (smbd_trace && st[15] != 0)
 		smbd_log("written past FatFs: %lu buffers in %lu ATA commands; ms starting them %lu, moving data %lu, waiting "
 		         "for their end %lu; %lu steps, %lu with nothing ready",

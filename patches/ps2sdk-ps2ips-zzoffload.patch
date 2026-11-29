@@ -234,7 +234,7 @@ diff -ruN a/iop/tcpip/tcpips/Makefile b/iop/tcpip/tcpips/Makefile
 diff -ruN a/iop/tcpip/tcpips/src/bulk_min.h b/iop/tcpip/tcpips/src/bulk_min.h
 --- a/iop/tcpip/tcpips/src/bulk_min.h
 +++ b/iop/tcpip/tcpips/src/bulk_min.h
-@@ -0,0 +1,56 @@
+@@ -0,0 +1,57 @@
 +/* ps2-smbd's bulk path in our ps2ip-nm.irx (exports 58, 59 of its ps2ip table; not in ps2sdk) */
 +#ifndef BULK_MIN_H
 +#define BULK_MIN_H
@@ -276,6 +276,7 @@ diff -ruN a/iop/tcpip/tcpips/src/bulk_min.h b/iop/tcpip/tcpips/src/bulk_min.h
 +	void (*took)(void *ctx, u32 n);
 +	u32 (*space)(void *ctx);
 +	void *ctx;
++	u32 (*headroom)(void *ctx);	/* or NULL: bytes of the buffer before where room() points (lent, put back) */
 +};
 +/* the next len bytes of socket s into sink, past lwIP: 0 all taken, -2 not started (through lwIP for now), -1 failed */
 +extern int ps2ip_bulk_recv(int s, u32 len, const struct bulk_sink *sink);
@@ -415,7 +416,7 @@ diff -ruN a/iop/tcpip/tcpips/src/irx_imports.h b/iop/tcpip/tcpips/src/irx_import
 diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 --- a/iop/tcpip/tcpips/src/offload.c
 +++ b/iop/tcpip/tcpips/src/offload.c
-@@ -0,0 +1,2899 @@
+@@ -0,0 +1,2912 @@
 +/*
 + * ps2-smbd's SMB2 offload (not in ps2sdk). For a socket the EE has enabled, ps2ips reads the TCP stream
 + * itself and splits it into SMB2 PDUs (a 4-byte length, the 64-byte header, the command's fixed part).
@@ -565,7 +566,8 @@ diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 +
 +static struct off_sock socks[OFFLOAD_SOCKETS];
 +static struct off_file files[OFFLOAD_FILES];
-+static u8 out_buf[NB_HDR + SMB2_HDR + 16 + CHUNK] __attribute__((aligned(64)));
++static u8 out_buf[NB_HDR + SMB2_HDR + 16 + CHUNK + 64] __attribute__((aligned(64)));	/* (64: a frame's DMA past
++											   the data, the bulk receive) */
 +static int out_zeroed = -1;			/* out_buf's data part holds zeros up to this length */
 +
 +static struct off_sock *sock_of(int s)
@@ -2668,6 +2670,17 @@ diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 +	return Ring[st->wr_buf - 1].data + st->wr_lead + st->wr_shift + st->wr_fill;
 +}
 +
++/* bytes of the buffer before where sink_room() points: lent to the bulk receive for a frame's headers, which it
++   takes with the data in one DMA, and puts back */
++static u32 sink_headroom(void *ctx)
++{
++	struct off_sock *st = (struct off_sock *)ctx;
++
++	if (st->wr_file->fd < 0)
++		return NB_HDR + SMB2_HDR + 16;	/* (out_buf's part before the data) */
++	return st->wr_buf ? st->wr_lead + st->wr_shift + st->wr_fill : 0;
++}
++
 +static void wr_took(struct off_sock *st, u32 n);
 +
 +static void sink_took(void *ctx, u32 n)
@@ -2810,6 +2823,7 @@ diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 +			sink.took = sink_took;
 +			sink.space = sink_space;
 +			sink.ctx = st;
++			sink.headroom = sink_headroom;
 +			r = ps2ip_bulk_recv(s, st->wr_left, &sink);
 +			if (r == 0) {
 +				taken++;	/* (bytes came, not through lwIP) */
