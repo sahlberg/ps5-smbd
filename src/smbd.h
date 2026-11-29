@@ -43,8 +43,10 @@ void smbd_memlog_read(unsigned char *buf, size_t len, unsigned long long offset)
 #ifdef SMBD_PS2_OFFLOAD
 void ps2_offload_connection(int fd); /* the IOP reads this client's SMB2 stream (src/ps2.c) */
 /* READs of an open file answered by the IOP: the connection's socket, the FileId, the session and tree, the
-   file's descriptor (-1: zeros, an smbd-null file). 0, or -1 when the IOP does not take it. */
-int ps2_offload_register(int sock, const uint8_t file_id[16], uint64_t session_id, uint32_t tree_id, int fd);
+   file's descriptor (-1: zeros, an smbd-null file), and its path when it is open read-only (the IOP may read it
+   ahead itself; NULL: not). 0, or -1 when the IOP does not take it. */
+int ps2_offload_register(int sock, const uint8_t file_id[16], uint64_t session_id, uint32_t tree_id, int fd,
+                         const char *path);
 void ps2_offload_unregister(int sock, const uint8_t file_id[16]); /* before the file is closed */
 #endif
 int share_available(int index);

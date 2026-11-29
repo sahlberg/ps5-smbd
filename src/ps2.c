@@ -1086,20 +1086,27 @@ void ps2_offload_connection(int fd)
 		         (unsigned long)(f[10] & 0xffff));
 }
 
-int ps2_offload_register(int sock, const uint8_t file_id[16], uint64_t session_id, uint32_t tree_id, int fd)
+int ps2_offload_register(int sock, const uint8_t file_id[16], uint64_t session_id, uint32_t tree_id, int fd,
+                         const char *path)
 {
 	struct { /* ps2ips' offload_register_arg; the EE is little endian, as SMB2 is */
 		uint8_t file_id[16];
 		uint64_t session_id;
 		uint32_t tree_id;
 		int32_t fd;
+		char path[256];
 	} __attribute__((packed)) a;
 	int s = ps2sdk_get_iop_fd(sock);
 
+	memset(&a, 0, sizeof(a));
 	memcpy(a.file_id, file_id, 16);
 	a.session_id = session_id;
 	a.tree_id = tree_id;
 	a.fd = -1;
+	/* a read-only file the IOP may read ahead itself (by this path, with a descriptor of its own): on the USB
+	   drives and memory cards; the hard drive's ATA DMA would share DEV9's channel with the network's */
+	if (path != NULL && strlen(path) < sizeof(a.path) && (!strncmp(path, "usb", 3) || !strncmp(path, "mc", 2)))
+		strcpy(a.path, path);
 	if (fd >= 0 && (a.fd = ps2sdk_get_iop_fd(fd)) < 0)
 		return -1; /* not a file of the IOP's iomanX */
 	if (s < 0 || ps2ip_offload(OFFLOAD_OP_REGISTER, s, &a, sizeof(a)) < 0)
@@ -1120,10 +1127,11 @@ void ps2_offload_unregister(int sock, const uint8_t file_id[16])
 	if (smbd_trace && ps2ip_offload(OFFLOAD_OP_STATS, s, st, sizeof(st)) == 0 &&
 	    ps2ip_offload(OFFLOAD_OP_BULK, s, b, sizeof(b)) == 0)
 		smbd_log("offload on socket %d: %lu READs answered on the IOP (%lu KiB), %lu PDUs to the EE, %lu drive "
-		         "errors; bulk: %lu segments in %lu ms, %lu of %lu pure ACKs taken, %lu sent again, %lu timeouts",
+		         "errors; bulk: %lu segments in %lu ms, %lu of %lu pure ACKs taken, %lu sent again, %lu timeouts, "
+		         "%lu waits for the drive",
 		         sock, (unsigned long)st[0], (unsigned long)st[1], (unsigned long)st[2], (unsigned long)st[3],
 		         (unsigned long)b[3], (unsigned long)b[6] / 1000, (unsigned long)b[1], (unsigned long)b[0],
-		         (unsigned long)b[7], (unsigned long)b[8]);
+		         (unsigned long)b[7], (unsigned long)b[8], (unsigned long)b[10]);
 }
 #endif
 

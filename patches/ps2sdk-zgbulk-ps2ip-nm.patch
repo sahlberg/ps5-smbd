@@ -3,8 +3,9 @@ ps2-smbd's bulk path in ps2ip-nm.irx: a reply sent from here instead of by lwIP'
 from precomputed sums, and handed to our smap.irx directly (SmapTxDirect(), SmapRxPoll():
 patches/ps2sdk-smap-ztxdirect.patch); lwIP's snd_nxt and lastack follow the send, pure ACKs stop here.
 Exports 58 ps2ip_bulk_hook(), 59 ps2ip_bulk_stats() (counters; the last failed send), 60 ps2ip_bulk_send()
-(a header and data on a connection). The data is zeros for now (ps2-smbd's smbd-null files): about 10.8 MB/s
-from a PS2 slim.
+(a header and data on a connection). The data is zeros (ps2-smbd's smbd-null files: about 10.9 MB/s from a
+PS2 slim) or comes from a struct bulk_source (ps2ips' reading ahead), copied and summed into the frames in
+one pass; while it is not there yet the send sleeps 200 us at a time.
 
 diff -ruN a/iop/tcpip/tcpip-netman/src/exports.tab b/iop/tcpip/tcpip-netman/src/exports.tab
 --- a/iop/tcpip/tcpip-netman/src/exports.tab
@@ -55,7 +56,7 @@ diff -ruN a/iop/tcpip/tcpip-netman/src/ps2ip.c b/iop/tcpip/tcpip-netman/src/ps2i
  #include "lwip/prot/dhcp.h"
  #include "lwip/netif.h"
  #include "lwip/dhcp.h"
-@@ -262,8 +265,468 @@
+@@ -262,8 +265,546 @@
  	pbuf_free(packet);
  }
  
@@ -79,6 +80,16 @@ diff -ruN a/iop/tcpip/tcpip-netman/src/ps2ip.c b/iop/tcpip/tcpip-netman/src/ps2i
 +#define BULK_FRAMES		4		/* built, not yet taken by the driver */
 +#define BULK_HDRS		(14 + 20 + 20)
 +
++/* where a bulk send's data comes from (NULL: zeros): get() gives where the data at offset lies and how many bytes
++   of it are there in one piece (NULL: not yet), release() says the data before offset is acknowledged (ps2ips'
++   reading ahead, the same struct there) */
++struct bulk_source
++{
++	const u8 *(*get)(void *ctx, u32 offset, u32 *avail);
++	void (*release)(void *ctx, u32 offset);
++	void *ctx;
++};
++
 +static struct
 +{
 +	struct tcp_pcb *volatile pcb;	/* the connection looked at */
@@ -90,6 +101,8 @@ diff -ruN a/iop/tcpip/tcpip-netman/src/ps2ip.c b/iop/tcpip/tcpip-netman/src/ps2i
 +	volatile u32 acks;		/* una moves: the sender turns them into progress_us (no clock reads per ACK) */
 +	u32 acks_seen;
 +	u32 start, nxt, end;
++	u32 hdr_len, released;		/* the stream's header; the data given back up to (bulk_source.release()) */
++	const struct bulk_source *src;
 +	u8 tmpl[BULK_HDRS] __attribute__((aligned(4)));
 +	u8 pseudo[12] __attribute__((aligned(4)));
 +	u16 ip_id;
@@ -114,7 +127,7 @@ diff -ruN a/iop/tcpip/tcpip-netman/src/ps2ip.c b/iop/tcpip/tcpip-netman/src/ps2i
 +static struct
 +{
 +	u32 pure_acks, eaten, acked, last_ack, have_ack, resent, timeouts;
-+	u32 segs, full, waits, send_us, nolink;
++	u32 segs, full, waits, send_us, nolink, data_waits;
 +} BulkStats;
 +
 +/* the last bulk send that failed, kept past its connection: ps2ip_bulk_stats() with out[0] 0xFA11 */
@@ -273,15 +286,38 @@ diff -ruN a/iop/tcpip/tcpip-netman/src/ps2ip.c b/iop/tcpip/tcpip-netman/src/ps2i
 +static void BulkBuild(int i, u32 seq, const u8 *hdr, u32 hdr_len, u32 len, u32 ack, u32 wnd, int last)
 +{
 +	u8 *f = BulkFrame[i], *ip = f + 14, *tcp = ip + 20, *d = tcp + 20;
-+	u32 off = seq - Bulk.start, n = 0, sum, w;
++	u32 off = seq - Bulk.start, n = 0, sum, w, dsum = 0;
 +
 +	if (off < hdr_len) {
 +		n = LWIP_MIN(len, hdr_len - off);
 +		memcpy(d, hdr + off, n);
 +	}
-+	if (BulkFrameDirty[i] > n)
-+		memset(d + n, 0, BulkFrameDirty[i] - n);
-+	BulkFrameDirty[i] = (u16)n;
++	/* dirty[]: how much of the payload may not be zeros (zeros are neither copied nor summed) */
++	if (Bulk.src != NULL && BulkFrameDirty[i] < len)
++		BulkFrameDirty[i] = (u16)len;
++	if (Bulk.src == NULL) {
++		if (BulkFrameDirty[i] > n)
++			memset(d + n, 0, BulkFrameDirty[i] - n);
++		BulkFrameDirty[i] = (u16)n;
++	} else if (n < len) {
++		/* the data from the source (BulkDataReady() found it there), copied and summed in one pass; a piece
++		   that starts at an odd offset in the segment has its sum's bytes the other way round */
++		u32 doff = off + n - hdr_len, need = len - n, done = 0;
++
++		while (need > 0) {
++			u32 avail = 0, take, ps;
++			const u8 *p = Bulk.src->get(Bulk.src->ctx, doff, &avail);
++
++			if (p == NULL || avail == 0)
++				break;	/* cannot be: checked before */
++			take = LWIP_MIN(avail, need);
++			ps = ps2ip_chksum_copy(d + n + done, p, (unsigned short)take);
++			dsum += ((n + done) & 1) ? BulkHalf(ps) : ps;
++			done += take;
++			doff += take;
++			need -= take;
++		}
++	}
 +	/* IP: length, id, checksum */
 +	w = BulkHalf(20 + 20 + len);
 +	*(u16 *)(void *)(ip + 2) = (u16)w;
@@ -313,18 +349,35 @@ diff -ruN a/iop/tcpip/tcpip-netman/src/ps2ip.c b/iop/tcpip/tcpip-netman/src/ps2i
 +	sum += BulkHalf(20 + len);
 +	if (n)
 +		sum += ps2ip_chksum(d, (int)n);
++	sum += dsum;
 +	*(u16 *)(void *)(tcp + 16) = (u16)~BulkFold(sum);
 +	BulkFrameLen[i] = (u16)(BULK_HDRS + len);
 +}
 +
-+/* exported: send hdr_len bytes of hdr, then data_len zeros, on lwIP socket s. 0 when all is acknowledged; -2 when
-+   it could not start (nothing sent: lwIP may send it instead), -1 when it failed on the way. */
-+int ps2ip_bulk_send(int s, const void *hdr, u32 hdr_len, u32 data_len)
++/* the source has the data of the segment of len bytes at seq, in at most two pieces (BulkBuild() takes them) */
++static int BulkDataReady(u32 seq, u32 len)
++{
++	u32 off = seq - Bulk.start, doff, need, avail = 0, more = 0;
++
++	if (Bulk.src == NULL || off + len <= Bulk.hdr_len)
++		return 1;
++	doff = (off > Bulk.hdr_len) ? off - Bulk.hdr_len : 0;
++	need = (off > Bulk.hdr_len) ? len : len - (Bulk.hdr_len - off);
++	if (Bulk.src->get(Bulk.src->ctx, doff, &avail) == NULL)
++		return 0;
++	if (avail >= need)
++		return 1;
++	return Bulk.src->get(Bulk.src->ctx, doff + avail, &more) != NULL && more >= need - avail;
++}
++
++/* exported: send hdr_len bytes of hdr, then data_len bytes from src (NULL: zeros), on lwIP socket s. 0 when all is
++   acknowledged; -2 when it could not start (nothing sent: lwIP may send it instead), -1 when it failed on the way. */
++int ps2ip_bulk_send(int s, const void *hdr, u32 hdr_len, u32 data_len, const struct bulk_source *src)
 +{
 +	struct lwip_sock *sock;
 +	struct tcp_pcb *pcb;
 +	u32 mss, last_rto = 0, t_start;
-+	int waited, i;
++	int waited, i, data_waited = 0;
 +
 +	/* lwIP's own sending on the connection first finished: its unacknowledged data is lwIP's to resend */
 +	for (waited = 0;; waited++) {
@@ -350,6 +403,9 @@ diff -ruN a/iop/tcpip/tcpip-netman/src/ps2ip.c b/iop/tcpip/tcpip-netman/src/ps2i
 +	Bulk.pcb = pcb;
 +	Bulk.start = Bulk.nxt = Bulk.una = Bulk.max = pcb->snd_nxt;
 +	Bulk.end = Bulk.start + hdr_len + data_len;
++	Bulk.hdr_len = hdr_len;
++	Bulk.released = 0;
++	Bulk.src = src;
 +	Bulk.wnd = pcb->snd_wnd;
 +	Bulk.dupacks = 0;
 +	Bulk.error = 0;
@@ -364,12 +420,17 @@ diff -ruN a/iop/tcpip/tcpip-netman/src/ps2ip.c b/iop/tcpip/tcpip-netman/src/ps2i
 +
 +	while (Bulk.una != Bulk.end && !Bulk.error) {
 +		u32 una;
-+		int progress = 0;
++		int progress = 0, data_wait = 0;
 +		static u32 spins;
 +
 +		/* the SMAP driver's thread leaves Rx to us during the send: the ACKs come in here */
 +		SmapRxPoll();
 +		una = Bulk.una;
++		/* the source's data that is acknowledged is given back (to be read ahead into again) */
++		if (src != NULL && una - Bulk.start > hdr_len && una - Bulk.start - hdr_len > Bulk.released) {
++			Bulk.released = una - Bulk.start - hdr_len;
++			src->release(src->ctx, Bulk.released);
++		}
 +
 +		/* progress (una moved) since the last look: its time, for the timeouts below */
 +		if (Bulk.acks != Bulk.acks_seen && (Bulk.dupacks >= 3 || (spins & 63) == 0 ||
@@ -420,6 +481,15 @@ diff -ruN a/iop/tcpip/tcpip-netman/src/ps2ip.c b/iop/tcpip/tcpip-netman/src/ps2i
 +
 +			if (Bulk.nxt + len - Bulk.una > limit)
 +				break;
++			if (!BulkDataReady(Bulk.nxt, len)) {
++				data_wait = 1;	/* not read yet */
++				break;
++			}
++			if (data_waited) {
++				/* the time spent waiting for the data is no time without ACKs */
++				Bulk.progress_us = BulkNowUs();
++				data_waited = 0;
++			}
 +			if (TCP_SEQ_GT(Bulk.nxt + len, Bulk.max)) {
 +				Bulk.max = Bulk.nxt + len;
 +				pcb->snd_nxt = pcb->snd_lbb = Bulk.max;	/* aligned stores, as in BulkInput() */
@@ -458,6 +528,14 @@ diff -ruN a/iop/tcpip/tcpip-netman/src/ps2ip.c b/iop/tcpip/tcpip-netman/src/ps2i
 +			break;
 +		if (progress || BulkCount > 0)
 +			continue;	/* more to build, or the FIFO to empty */
++		if (data_wait) {
++			/* the data is being read (ps2ips' reader thread, and the drive's threads under it, may run below
++			   us): sleep a little; the ACKs wait in the SMAP's Rx buffer */
++			data_waited = 1;
++			BulkStats.data_waits++;
++			DelayThread(200);
++			continue;
++		}
 +		/* the window is full: its ACKs come in only by polling (SmapRxPoll() above), so no sleeping; the IOP is
 +		   the transfer's meanwhile */
 +		BulkStats.waits++;
@@ -514,6 +592,7 @@ diff -ruN a/iop/tcpip/tcpip-netman/src/ps2ip.c b/iop/tcpip/tcpip-netman/src/ps2i
 +	out[7] = BulkStats.resent;
 +	out[8] = BulkStats.timeouts;
 +	out[9] = BulkStats.nolink;
++	out[10] = BulkStats.data_waits;
 +	UNLOCK_TCPIP_CORE();
 +}
 +

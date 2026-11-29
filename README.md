@@ -41,8 +41,9 @@ Build options besides the address:
 - `PS2_OFFLOAD=1` (with `PS2_IOPSTACK=1`, in development): plain unsigned SMB2 READs are answered on the IOP,
   without the EE. Reads of a `smbd-null*` file reach about 10.8 MB/s from a PS2 slim (wired, against about
   11.9 MB/s that 100 Mbit/s carries): the IOP sends its own TCP segments straight to the network adapter
-  (`patches/ps2sdk-zgbulk-ps2ip-nm.patch`, `patches/ps2sdk-smap-ztxdirect.patch`). A file's data still goes
-  through lwIP for now.
+  (`patches/ps2sdk-zgbulk-ps2ip-nm.patch`, `patches/ps2sdk-smap-ztxdirect.patch`). Files opened read-only on
+  a USB drive or memory card are read ahead on the IOP while their data goes out (a PS2 slim's USB 1.1 drive:
+  about 760 kB/s, from 570); the hard drive's still go through lwIP.
 - `PS2_EXEC=1` (testing): a new build can be started from the network. Upload it to a share as
   `smbd-exec-NAME.elf` and read it, or log in as user `smbd-exec-NAME`; user `smbd-reload` starts
   `usb0:/ps2-smbd.elf`. No password is asked, so leave it out of a build for everyday use.

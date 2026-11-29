@@ -3,20 +3,24 @@ ps2ip_offload()), ps2ips reads the TCP stream itself, splits it into SMB2 PDUs a
 replies. Plain unsigned READs of files the EE has registered (OFFLOAD_OP_REGISTER: FileId, SessionId,
 TreeId and the file's iomanX fd, or zeros) are answered on the IOP and never reach the EE; everything else
 goes to the EE unchanged (iop/tcpip/tcpips/src/offload.c). Zeros go out by ps2ip-nm's bulk path
-(ps2ip_bulk_send(), patches/ps2sdk-zgbulk-ps2ip-nm.patch), a file's data through lwIP's send().
+(ps2ip_bulk_send(), patches/ps2sdk-zgbulk-ps2ip-nm.patch). A file registered with its path (read-only) is
+read ahead by a reader thread, with an fd of its own, into a ring of 32 KiB buffers, past the READ while
+buffers are free; the bulk path sends from the ring and gives back what is acknowledged. Other files' data
+goes through lwIP's send(). A WRITE or SET_INFO passing to the EE drops what was read ahead.
 - select() advances such sockets and reports them readable only for bytes meant for the EE.
 - "Nothing now" reaches the EE's recv() as EAGAIN (the ps2ips glue made every failure ENFILE).
 - A connection the offload found reset keeps reporting ECONNRESET through getsockopt(SO_ERROR): lwIP hands
   the error out once, and the EE, which asks for it to tell a reset from a recv() that would only block,
   retried forever and kept the client's slot.
 - The RPC thread runs below the SMAP driver's (0x30, ps2sdk's 0x1e): above it, the CPU and the wire took
-  turns.
+  turns. Its stack is 8 KiB (ps2sdk's 2 KiB): opening a file on a USB drive from it overran 2 KiB and hung
+  the IOP.
 Applies after the other ps2sdk-ps2ips-* patches.
 
 diff -ruN a/common/include/ps2ip_rpc.h b/common/include/ps2ip_rpc.h
 --- a/common/include/ps2ip_rpc.h
 +++ b/common/include/ps2ip_rpc.h
-@@ -46,6 +46,40 @@
+@@ -46,6 +46,41 @@
      PS2IPS_ID_COUNT
  };
  
@@ -35,7 +39,7 @@ diff -ruN a/common/include/ps2ip_rpc.h b/common/include/ps2ip_rpc.h
 +{
 +    s32 op;
 +    s32 socket;
-+    u8 arg[48];
++    u8 arg[304];
 +} offload_pkt;
 +
 +typedef struct
@@ -44,6 +48,7 @@ diff -ruN a/common/include/ps2ip_rpc.h b/common/include/ps2ip_rpc.h
 +    u8 session_id[8];   /* as in the SMB2 header (little endian) */
 +    u8 tree_id[4];
 +    s32 fd;             /* the file's iomanX fd; -1: zeros */
++    char path[256];     /* the file's path for the IOP to read it ahead itself (read-only files), or "" */
 +} offload_register_arg;
 +
 +typedef struct
@@ -65,7 +70,7 @@ diff -ruN a/ee/rpc/tcpips/include/ps2ips.h b/ee/rpc/tcpips/include/ps2ips.h
  extern int ps2ip_init(void);
  extern void ps2ip_deinit(void);
 +/* ps2-smbd's extension: the SMB2 offload in ps2ips.irx (OFFLOAD_OP_* in ps2ip_rpc.h), on a socket (its IOP
-+   fd); arg/arglen: the operation's argument (at most 48 bytes), replaced by its output. Returns 0 or -1. */
++   fd); arg/arglen: the operation's argument (at most 304 bytes), replaced by its output. Returns 0 or -1. */
 +extern int ps2ip_offload(int op, int iop_socket, void *arg, int arglen);
  
  #ifdef __cplusplus
@@ -141,7 +146,7 @@ diff -ruN a/iop/tcpip/tcpips/Makefile b/iop/tcpip/tcpips/Makefile
 diff -ruN a/iop/tcpip/tcpips/src/bulk_min.h b/iop/tcpip/tcpips/src/bulk_min.h
 --- a/iop/tcpip/tcpips/src/bulk_min.h
 +++ b/iop/tcpip/tcpips/src/bulk_min.h
-@@ -0,0 +1,17 @@
+@@ -0,0 +1,26 @@
 +/* ps2-smbd's bulk path in our ps2ip-nm.irx (exports 58, 59 of its ps2ip table; not in ps2sdk) */
 +#ifndef BULK_MIN_H
 +#define BULK_MIN_H
@@ -151,8 +156,17 @@ diff -ruN a/iop/tcpip/tcpips/src/bulk_min.h b/iop/tcpip/tcpips/src/bulk_min.h
 +
 +extern int ps2ip_bulk_hook(int s, int on);
 +extern void ps2ip_bulk_stats(u32 *out);
-+/* hdr_len bytes of hdr, then data_len zeros: 0 acknowledged, -2 not started (nothing sent), -1 failed */
-+extern int ps2ip_bulk_send(int s, const void *hdr, u32 hdr_len, u32 data_len);
++/* Where a bulk send's data comes from (NULL: zeros): get() gives where the data at offset lies and how many bytes
++   of it are there in one piece (NULL: not yet), release() says the data before offset is acknowledged. The same
++   struct as ps2ip-nm's. */
++struct bulk_source
++{
++	const u8 *(*get)(void *ctx, u32 offset, u32 *avail);
++	void (*release)(void *ctx, u32 offset);
++	void *ctx;
++};
++/* hdr_len bytes of hdr, then data_len bytes of src: 0 acknowledged, -2 not started (nothing sent), -1 failed */
++extern int ps2ip_bulk_send(int s, const void *hdr, u32 hdr_len, u32 data_len, const struct bulk_source *src);
 +
 +#define I_ps2ip_bulk_hook DECLARE_IMPORT(58, ps2ip_bulk_hook)
 +#define I_ps2ip_bulk_stats DECLARE_IMPORT(59, ps2ip_bulk_stats)
@@ -180,20 +194,33 @@ diff -ruN a/iop/tcpip/tcpips/src/imports.lst b/iop/tcpip/tcpips/src/imports.lst
  I_ps2ip_setconfig
  #ifdef PS2IP_DNS
  I_lwip_gethostbyname
-@@ -57,3 +61,9 @@
+@@ -57,3 +61,22 @@
  I_dns_getserver
  #endif
  ps2ip_IMPORTS_end
 +
 +iomanX_IMPORTS_start
++I_iomanX_open
++I_iomanX_close
 +I_iomanX_read
 +I_iomanX_lseek64
 +I_iomanX_lseek
 +iomanX_IMPORTS_end
++
++sysmem_IMPORTS_start
++I_AllocSysMemory
++I_QueryMaxFreeMemSize
++sysmem_IMPORTS_end
++
++thsemap_IMPORTS_start
++I_CreateSema
++I_WaitSema
++I_SignalSema
++thsemap_IMPORTS_end
 diff -ruN a/iop/tcpip/tcpips/src/iomanx_min.h b/iop/tcpip/tcpips/src/iomanx_min.h
 --- a/iop/tcpip/tcpips/src/iomanx_min.h
 +++ b/iop/tcpip/tcpips/src/iomanx_min.h
-@@ -0,0 +1,19 @@
+@@ -0,0 +1,23 @@
 +/* The two iomanX calls offload.c needs, without iomanX.h: its inline read()/write()/close() would clash
 +   with lwIP's socket names. */
 +#ifndef IOMANX_MIN_H
@@ -202,12 +229,16 @@ diff -ruN a/iop/tcpip/tcpips/src/iomanx_min.h b/iop/tcpip/tcpips/src/iomanx_min.
 +#include <types.h>
 +#include <irx.h>
 +
++extern int iomanX_open(const char *name, int flags, ...);
++extern int iomanX_close(int fd);
 +extern int iomanX_read(int fd, void *ptr, int size);
 +extern s64 iomanX_lseek64(int fd, s64 offset, int whence);
 +extern int iomanX_lseek(int fd, int offset, int whence);
 +
 +#define iomanX_IMPORTS_start DECLARE_IMPORT_TABLE(iomanx, 1, 1)
 +#define iomanX_IMPORTS_end END_IMPORT_TABLE
++#define I_iomanX_open DECLARE_IMPORT(4, iomanX_open)
++#define I_iomanX_close DECLARE_IMPORT(5, iomanX_close)
 +#define I_iomanX_read DECLARE_IMPORT(6, iomanX_read)
 +#define I_iomanX_lseek64 DECLARE_IMPORT(30, iomanX_lseek64)
 +#define I_iomanX_lseek DECLARE_IMPORT(8, iomanX_lseek)
@@ -216,18 +247,20 @@ diff -ruN a/iop/tcpip/tcpips/src/iomanx_min.h b/iop/tcpip/tcpips/src/iomanx_min.
 diff -ruN a/iop/tcpip/tcpips/src/irx_imports.h b/iop/tcpip/tcpips/src/irx_imports.h
 --- a/iop/tcpip/tcpips/src/irx_imports.h
 +++ b/iop/tcpip/tcpips/src/irx_imports.h
-@@ -23,5 +23,7 @@
+@@ -23,5 +23,9 @@
  #include "stdio.h"
  #include "sysclib.h"
  #include "thbase.h"
 +#include "iomanx_min.h"
++#include "sysmem_min.h"
++#include "thsemap.h"
 +#include "bulk_min.h"
  
  #endif /* IOP_IRX_IMPORTS_H */
 diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 --- a/iop/tcpip/tcpips/src/offload.c
 +++ b/iop/tcpip/tcpips/src/offload.c
-@@ -0,0 +1,685 @@
+@@ -0,0 +1,984 @@
 +/*
 + * ps2-smbd's SMB2 offload (not in ps2sdk). For a socket the EE has enabled, ps2ips reads the TCP stream
 + * itself and splits it into SMB2 PDUs (a 4-byte length, the 64-byte header, the command's fixed part).
@@ -249,9 +282,12 @@ diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 +#include <types.h>
 +#include <sysclib.h>
 +#include <thbase.h>
++#include <thsemap.h>
++#include <intrman.h>
 +#include <ps2ip.h>
 +#include <ps2ip_rpc.h>
 +#include "iomanx_min.h"
++#include "sysmem_min.h"
 +#include "bulk_min.h"
 +#include "offload.h"
 +
@@ -271,6 +307,8 @@ diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 +
 +#define SMB2_READ_CMD		0x0008
 +#define SMB2_CLOSE_CMD		0x0006
++#define SMB2_WRITE_CMD		0x0009
++#define SMB2_SET_INFO_CMD	0x0011
 +#define FLAG_REPLY		0x00000001
 +#define FLAG_ASYNC		0x00000002
 +#define FLAG_RELATED		0x00000004
@@ -285,6 +323,9 @@ diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 +	u8 session_id[8];
 +	u8 tree_id[4];
 +	int fd;					/* iomanX fd; -1: zeros (ps2-smbd's smbd-null test files) */
++	int rfd;				/* our own read-only fd for reading ahead (the reader thread's), or -1 */
++	s64 size;				/* the file's size when registered (read-only files) */
++	s64 rpos;				/* rfd's position (the reader thread's) */
 +};
 +
 +struct off_sock {
@@ -366,6 +407,237 @@ diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 +	return !st || st->fwd_left > 0;
 +}
 +
++/* ---- reading ahead: a file's data for ps2ip-nm's bulk path ----
++   A reader thread reads the file of the last READ answered here sequentially into a ring of buffers, with its
++   own read-only fd (the EE's fd has a position of its own), and goes on past the READ while buffers are free:
++   a client reading on finds its data there. The bulk send takes the data from the ring (RingGet()) and gives
++   back what is acknowledged (RingRelease()); data not yet acknowledged stays, to be sent again. A READ the ring
++   does not follow (another file, an offset behind or ahead of the reading) starts the reading over there.
++   State changes between the two threads are made with interrupts off (a single CPU). */
++#define RING_BUF_SIZE		(32 * 1024)
++#define RING_BUFS		8			/* fewer when the IOP has not the memory */
++#define RING_RESERVE		(128 * 1024)		/* IOP memory left to the others */
++#define RING_FREE		0
++#define RING_READING		1
++#define RING_FULL		2
++#define READER_PRIO		0x2c			/* above the RPC thread (0x30), which waits on it */
++
++struct ring_buf {
++	volatile int state;
++	struct off_file *file;
++	s64 off;
++	u32 len, gen;
++	u8 *data;
++};
++
++static struct ring_buf Ring[RING_BUFS];
++static int RingCount;
++static struct {
++	struct off_file *volatile file;		/* the file read ahead, or NULL */
++	volatile s64 next;			/* the next offset to read */
++	volatile u32 gen;			/* reads of an older generation (target) are dropped */
++	int sema, thread;
++} Reader = { NULL, 0, 0, -1, -1 };
++
++static s64 file_seek(int fd, s64 offset, int whence);
++
++static void ReaderThread(void *arg)
++{
++	(void)arg;
++	for (;;) {
++		WaitSema(Reader.sema);
++		for (;;) {
++			struct ring_buf *b = NULL;
++			struct off_file *f;
++			s64 off;
++			u32 gen, want = 0;
++			int i, n, intr;
++
++			CpuSuspendIntr(&intr);
++			f = Reader.file;
++			off = Reader.next;
++			gen = Reader.gen;
++			if (f != NULL && f->rfd >= 0 && off < f->size)
++				for (i = 0; i < RingCount; i++)
++					if (Ring[i].state == RING_FREE) {
++						b = &Ring[i];
++						break;
++					}
++			if (b != NULL) {
++				want = (u32)MIN((s64)RING_BUF_SIZE, f->size - off);
++				b->state = RING_READING;
++				b->file = f;
++				b->off = off;
++				b->gen = gen;
++				Reader.next = off + want;
++			}
++			CpuResumeIntr(intr);
++			if (b == NULL)
++				break;
++			if (f->rpos != off)
++				f->rpos = file_seek(f->rfd, off, 0 /* SEEK_SET */);
++			n = (f->rpos == off) ? iomanX_read(f->rfd, b->data, want) : -1;
++			f->rpos = (n > 0) ? off + n : -1;
++			CpuSuspendIntr(&intr);
++			if (n <= 0 || b->gen != Reader.gen) {
++				b->state = RING_FREE;
++				if (n <= 0 && b->gen == Reader.gen)
++					Reader.file = NULL;	/* a read error: the bulk send gives up on the data */
++			} else {
++				b->len = (u32)n;
++				b->state = RING_FULL;
++				if ((u32)n < want)
++					Reader.next = off + n;
++			}
++			CpuResumeIntr(intr);
++		}
++	}
++}
++
++/* the ring and the reader thread, at the first file read ahead: 0, or -1 without them */
++static int ReaderStart(void)
++{
++	iop_sema_t sema = { 0, 0, 0, 1 };	/* attr, option, initial, max */
++	iop_thread_t t;
++	int i;
++
++	if (Reader.thread >= 0)
++		return 0;
++	for (i = 0; i < RING_BUFS; i++) {
++		if (QueryMaxFreeMemSize() < RING_BUF_SIZE + RING_RESERVE)
++			break;
++		Ring[i].data = AllocSysMemory(0 /* ALLOC_FIRST */, RING_BUF_SIZE, NULL);
++		if (Ring[i].data == NULL)
++			break;
++		Ring[i].state = RING_FREE;
++	}
++	RingCount = i;
++	if (RingCount < 3 || (Reader.sema = CreateSema(&sema)) < 0)
++		return -1;
++	memset(&t, 0, sizeof(t));
++	t.attr = TH_C;
++	t.thread = ReaderThread;
++	t.stacksize = 0x2000;	/* the file system's read runs on it */
++	t.priority = READER_PRIO;
++	if ((Reader.thread = CreateThread(&t)) < 0 || StartThread(Reader.thread, NULL) < 0) {
++		Reader.thread = -1;
++		return -1;
++	}
++	return 0;
++}
++
++/* the data of a bulk send: the file and the file's offset of the data's start */
++struct ring_req {
++	struct off_file *file;
++	s64 base;
++};
++
++static const u8 *RingGet(void *ctx, u32 offset, u32 *avail)
++{
++	struct ring_req *r = (struct ring_req *)ctx;
++	struct off_file *f = r->file;
++	s64 off = r->base + offset, low = -1;
++	const u8 *p = NULL;
++	int i, intr, restart = 0;
++
++	CpuSuspendIntr(&intr);
++	for (i = 0; i < RingCount; i++) {
++		struct ring_buf *b = &Ring[i];
++
++		if (b->state == RING_FREE || b->file != f || b->gen != Reader.gen)
++			continue;
++		if (low < 0 || b->off < low)
++			low = b->off;
++		if (b->state == RING_FULL && off >= b->off && off < b->off + b->len) {
++			p = b->data + (off - b->off);
++			*avail = (u32)(b->off + b->len - off);
++		}
++	}
++	/* not there: unless the reading is on its way to it, start the reading over at it */
++	if (p == NULL && (Reader.file != f || off > Reader.next || (low >= 0 && off < low) ||
++	                  (low < 0 && off != Reader.next))) {
++		for (i = 0; i < RingCount; i++)
++			if (Ring[i].state == RING_FULL)
++				Ring[i].state = RING_FREE;
++		Reader.file = f;
++		Reader.next = off;
++		Reader.gen++;
++		restart = 1;
++	}
++	CpuResumeIntr(intr);
++	if (restart || p == NULL)
++		SignalSema(Reader.sema);
++	return p;
++}
++
++static void RingRelease(void *ctx, u32 offset)
++{
++	struct ring_req *r = (struct ring_req *)ctx;
++	s64 off = r->base + offset;
++	int i, intr, freed = 0;
++
++	CpuSuspendIntr(&intr);
++	for (i = 0; i < RingCount; i++) {
++		struct ring_buf *b = &Ring[i];
++
++		if (b->state == RING_FULL && b->file == r->file && b->off + b->len <= off) {
++			b->state = RING_FREE;
++			freed = 1;
++		}
++	}
++	CpuResumeIntr(intr);
++	if (freed)
++		SignalSema(Reader.sema);
++}
++
++/* what was read ahead may be old: dropped (the reading starts again at the next READ) */
++static void RingForget(void)
++{
++	int i, intr;
++
++	CpuSuspendIntr(&intr);
++	Reader.file = NULL;
++	Reader.gen++;
++	for (i = 0; i < RingCount; i++)
++		if (Ring[i].state == RING_FULL)
++			Ring[i].state = RING_FREE;
++	CpuResumeIntr(intr);
++}
++
++/* a registered file is no longer answered here: the reading ahead stops, its fd is closed once no read of it
++   runs */
++static void file_drop(struct off_file *f)
++{
++	int i, intr, busy;
++
++	if (!f->used)
++		return;
++	f->used = 0;
++	if (f->rfd < 0)
++		return;
++	do {
++		busy = 0;
++		CpuSuspendIntr(&intr);
++		if (Reader.file == f) {
++			Reader.file = NULL;
++			Reader.gen++;
++		}
++		for (i = 0; i < RingCount; i++) {
++			if (Ring[i].file != f)
++				continue;
++			if (Ring[i].state == RING_READING)
++				busy = 1;
++			else
++				Ring[i].state = RING_FREE;
++		}
++		CpuResumeIntr(intr);
++		if (busy)
++			DelayThread(1000);
++	} while (busy);
++	iomanX_close(f->rfd);
++	f->rfd = -1;
++}
++
 +void offload_reset(int s)
 +{
 +	int i;
@@ -377,7 +649,7 @@ diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 +	memset(&socks[s], 0, sizeof(socks[s]));
 +	for (i = 0; i < OFFLOAD_FILES; i++)
 +		if (files[i].used && files[i].socket == s)
-+			files[i].used = 0;
++			file_drop(&files[i]);
 +}
 +
 +static struct off_file *file_of(int s, const u8 *file_id)
@@ -508,6 +780,40 @@ diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 +	u32 have, sent = 0;
 +	int first;
 +
++	if (f->rfd >= 0) {
++		/* a file read ahead: its data from the ring by the bulk path (-2: it did not start, nothing was sent;
++		   then through lwIP below) */
++		struct ring_req src_req;
++		struct bulk_source src;
++		int r;
++
++		if (offset >= f->size) {
++			send_error(s, req, STATUS_END_OF_FILE);
++			return 0;
++		}
++		if ((s64)length > f->size - offset)
++			length = (u32)(f->size - offset);
++		make_header(req, 0, 16 + length);
++		memset(body, 0, 16);
++		put16(body, 17);
++		body[2] = NB_HDR + SMB2_HDR + 16 - NB_HDR;	/* DataOffset: 80 */
++		put32(body + 4, length);
++		src_req.file = f;
++		src_req.base = offset;
++		src.get = RingGet;
++		src.release = RingRelease;
++		src.ctx = &src_req;
++		r = ps2ip_bulk_send(s, out_buf, NB_HDR + SMB2_HDR + 16, length, &src);
++		if (r != -2) {
++			if (r == 0) {
++				st->reads++;
++				st->read_kb += length >> 10;
++			} else {
++				st->errors++;
++			}
++			return 0;
++		}
++	}
 +	/* the first piece goes out with the header; its length decides the reply's */
 +	first = MIN(length, CHUNK);
 +	if (f->fd >= 0) {
@@ -549,7 +855,7 @@ diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 +		put16(body, 17);
 +		body[2] = NB_HDR + SMB2_HDR + 16 - NB_HDR;	/* DataOffset: 80 */
 +		put32(body + 4, length);
-+		r = ps2ip_bulk_send(s, out_buf, NB_HDR + SMB2_HDR + 16, length);
++		r = ps2ip_bulk_send(s, out_buf, NB_HDR + SMB2_HDR + 16, length, NULL);
 +		if (r != -2) {
 +			out_zeroed = -1;
 +			if (r == 0) {
@@ -622,17 +928,22 @@ diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 +	return f;
 +}
 +
-+/* a CLOSE passing to the EE: the file is no longer answered here (the EE also says so, later) */
++/* a CLOSE passing to the EE: the file is no longer answered here (the EE also says so, later). A WRITE or
++   SET_INFO (a file's size) on any connection: what was read ahead may change */
 +static void note_close(int s, struct off_sock *st)
 +{
 +	const u8 *req = st->hdr + NB_HDR;
 +	struct off_file *f;
 +
-+	if (st->hdr_have < NB_HDR + SMB2_HDR + 24 || req[0] != 0xFE || le16(req + 12) != SMB2_CLOSE_CMD)
++	if (st->hdr_have < NB_HDR + SMB2_HDR || req[0] != 0xFE)
++		return;
++	if ((le16(req + 12) == SMB2_WRITE_CMD || le16(req + 12) == SMB2_SET_INFO_CMD) && RingCount > 0)
++		RingForget();
++	if (st->hdr_have < NB_HDR + SMB2_HDR + 24 || le16(req + 12) != SMB2_CLOSE_CMD)
 +		return;
 +	f = file_of(s, req + SMB2_HDR + 8);
 +	if (f)
-+		f->used = 0;
++		file_drop(f);
 +}
 +
 +static int between_replies(struct off_sock *st)
@@ -676,7 +987,7 @@ diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 +			f = read_to_answer(s, st);	/* still registered? */
 +			if (f) {
 +				if (answer_read(s, st, f) < 0) {
-+					f->used = 0;	/* not readable here: this READ and the next are the EE's */
++					file_drop(f);	/* not readable here: this READ and the next are the EE's */
 +					goto pass_on;
 +				}
 +				st->skip_left = st->pdu_total - st->hdr_have;
@@ -713,7 +1024,7 @@ diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 +					return taken;
 +				}
 +				if (answer_read(s, st, f) < 0) {
-+					f->used = 0;	/* not readable here: this READ and the next are the EE's */
++					file_drop(f);	/* not readable here: this READ and the next are the EE's */
 +					goto pass_on;
 +				}
 +				st->skip_left = st->pdu_total - st->hdr_have;
@@ -869,11 +1180,13 @@ diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 +		}
 +		break;
 +	case OFFLOAD_OP_REGISTER: {
-+		const offload_register_arg *a = (const offload_register_arg *)pkt->arg;
++		offload_register_arg *a = (offload_register_arg *)pkt->arg;
 +
 +		if (!sock_of(pkt->socket))
 +			break;
 +		f = file_of(pkt->socket, a->file_id);
++		if (f)
++			file_drop(f);
 +		for (i = 0; !f && i < OFFLOAD_FILES; i++)
 +			if (!files[i].used)
 +				f = &files[i];
@@ -885,13 +1198,32 @@ diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 +		memcpy(f->session_id, a->session_id, 8);
 +		memcpy(f->tree_id, a->tree_id, 4);
 +		f->fd = a->fd;
++		f->rfd = -1;
++		f->size = 0;
++		f->rpos = -1;
++		/* a read-only file with its path: read ahead by the reader thread, sent by the bulk path */
++		a->path[sizeof(a->path) - 1] = 0;
++		if (a->path[0] && ReaderStart() == 0) {
++			int fd = iomanX_open(a->path, 1 /* O_RDONLY */);
++
++			if (fd >= 0) {
++				s64 size = file_seek(fd, 0, 2 /* SEEK_END */);
++
++				if (size >= 0) {
++					f->rfd = fd;
++					f->size = size;
++				} else {
++					iomanX_close(fd);
++				}
++			}
++		}
 +		result = 0;
 +		break;
 +	}
 +	case OFFLOAD_OP_UNREGISTER:
 +		f = file_of(pkt->socket, pkt->arg);
 +		if (f)
-+			f->used = 0;
++			file_drop(f);
 +		result = 0;
 +		break;
 +	case OFFLOAD_OP_BULK:
@@ -1111,11 +1443,15 @@ diff -ruN a/iop/tcpip/tcpips/src/ps2ips.c b/iop/tcpip/tcpips/src/ps2ips.c
  	default:
  		printf("PS2IPS: Unknown Function called!\n");
  
-@@ -689,7 +769,13 @@
+@@ -688,8 +768,16 @@
+ 	t.attr = TH_C;
  	t.option = 0;
  	t.thread = &threadRpcFunction;
- 	t.stacksize = 0x800;
+-	t.stacksize = 0x800;
 -	t.priority = 0x1e;
++	/* ps2-smbd: the offload opens and reads files on this thread (iomanX, the file system, the USB driver):
++	   ps2sdk's 0x800 is too little for them */
++	t.stacksize = 0x2000;
 +#ifndef PS2IPS_THREAD_PRIO
 +/* ps2-smbd: below the SMAP driver's thread (0x28), which sends the queued frames and takes in the ACKs. Above
 +   it, ps2ips filled lwIP's send buffer while nothing went out, then waited while SMAP sent: the CPU and the
@@ -1126,3 +1462,23 @@ diff -ruN a/iop/tcpip/tcpips/src/ps2ips.c b/iop/tcpip/tcpips/src/ps2ips.c
  
  	threadId = CreateThread( &t );
  	if ( threadId < 0 )
+diff -ruN a/iop/tcpip/tcpips/src/sysmem_min.h b/iop/tcpip/tcpips/src/sysmem_min.h
+--- a/iop/tcpip/tcpips/src/sysmem_min.h
++++ b/iop/tcpip/tcpips/src/sysmem_min.h
+@@ -0,0 +1,16 @@
++/* sysmem's AllocSysMemory(), QueryMaxFreeMemSize() for offload.c (the read-ahead ring), without sysmem.h */
++#ifndef SYSMEM_MIN_H
++#define SYSMEM_MIN_H
++
++#include <types.h>
++#include <irx.h>
++
++extern void *AllocSysMemory(int mode, int size, void *ptr);
++extern u32 QueryMaxFreeMemSize(void);
++
++#define sysmem_IMPORTS_start DECLARE_IMPORT_TABLE(sysmem, 1, 1)
++#define sysmem_IMPORTS_end END_IMPORT_TABLE
++#define I_AllocSysMemory DECLARE_IMPORT(4, AllocSysMemory)
++#define I_QueryMaxFreeMemSize DECLARE_IMPORT(7, QueryMaxFreeMemSize)
++
++#endif
