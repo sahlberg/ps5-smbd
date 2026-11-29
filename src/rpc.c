@@ -42,7 +42,13 @@ static void share_at(int i, const char **name, uint32_t *type, const char **rema
 	if (i < g_listed_count) {
 		const struct share *s = &smbd_shares[g_listed[i]];
 
+#ifdef SMBD_BUILD_TAG /* make ... PS2_CFLAGS=-DSMBD_BUILD_TAG=x: which build answers (testing) */
+#define TAG_STR2(x) #x
+#define TAG_STR(x) TAG_STR2(x)
+		snprintf(g_remarks[i], sizeof(g_remarks[i]), "%s %s [%s]", smbd_name, s->root, TAG_STR(SMBD_BUILD_TAG));
+#else
 		snprintf(g_remarks[i], sizeof(g_remarks[i]), "%s %s", smbd_name, s->root);
+#endif
 		*name = s->name;
 		*type = STYPE_DISKTREE;
 		*remark = g_remarks[i];

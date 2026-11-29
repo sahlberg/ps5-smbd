@@ -1,0 +1,78 @@
+ps2ip-nm.irx: a frame the driver refused (no memory to make a chained pbuf one piece) left lwIP's segment
+unsent with nothing to try again: lwIP sends unsent data when a segment comes in, and with everything
+acknowledged none comes. Once a sent frame has freed its memory, the driver now calls lwIP's tcp_txnow() on
+lwIP's thread. The refused frame's extra reference is also released (it leaked, and with it the segment's
+memory).
+
+diff -ruN a/iop/tcpip/tcpip-netman/src/ps2ip.c b/iop/tcpip/tcpip-netman/src/ps2ip.c
+diff -ruN a/iop/tcpip/tcpip-netman/src/ps2ip.c b/iop/tcpip/tcpip-netman/src/ps2ip.c
+--- a/iop/tcpip/tcpip-netman/src/ps2ip.c
++++ b/iop/tcpip/tcpip-netman/src/ps2ip.c
+@@ -27,6 +27,7 @@
+ #include "lwip/sys.h"
+ #include "lwip/tcp.h"
+ #include "lwip/tcpip.h"
++#include "lwip/priv/tcp_priv.h"	/* tcp_txnow() */
+ #include "lwip/prot/dhcp.h"
+ #include "lwip/netif.h"
+ #include "lwip/dhcp.h"
+@@ -280,6 +281,20 @@
+ 	return len;
+ }
+ 
++/* A frame refused by SMapLowLevelOutput() (no memory to make it one piece) leaves lwIP's segment unsent:
++   tcp_output() stops at it and sets TF_NAGLEMEMERR, and nothing tries again until a segment comes in. With
++   all data acknowledged nothing comes in, and the connection stalls until the peer gives up. lwIP has
++   tcp_txnow() for this: called here, on lwIP's thread, once a sent frame has freed its memory. */
++static volatile int TxRefused, TxKickQueued;
++static struct tcpip_callback_msg *TxKickMsg;
++
++static void TxKick(void *ctx)
++{
++	(void)ctx;
++	TxKickQueued = 0;
++	tcp_txnow();
++}
++
+ static void DeQTxPacket(void)
+ {
+ 	struct pbuf *toFree;
+@@ -307,6 +322,17 @@
+ 		toFree->next = NULL;
+ 		pbuf_free(toFree);
+ 	}
++
++	if(TxRefused && TxKickMsg != NULL && !TxKickQueued)
++	{
++		TxRefused = 0;
++		TxKickQueued = 1;
++		if(tcpip_callbackmsg_trycallback(TxKickMsg) != ERR_OK)
++		{
++			TxKickQueued = 0;
++			TxRefused = 1;	/* the next sent frame tries again */
++		}
++	}
+ }
+ 
+ static void EnQTxPacket(struct pbuf *tx)
+@@ -344,8 +370,11 @@
+ 		{	//No need to increase reference count because pbuf_coalesce() does it.
+ 			EnQTxPacket(pbuf);
+ 			NetManNetIFXmit();
+-		} else
++		} else {
++			pbuf_free(pOutput);	/* the reference taken above: lwIP keeps its own */
++			TxRefused = 1;
+ 			result = ERR_MEM;
++		}
+ 	} else {
+ 		pbuf_ref(pOutput);	//This will be freed later.
+ 		EnQTxPacket(pOutput);
+@@ -423,6 +452,7 @@
+ 
+ 	if((result = InitializeLWIP()) != 0)
+ 		return result;
++	TxKickMsg = tcpip_callbackmsg_new(TxKick, NULL);
+ 
+ 	netif_add(&NIF, IP, NM, GW, NULL, &SMapIFInit, tcpip_input);
+ 	netif_set_default(&NIF);

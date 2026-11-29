@@ -35,13 +35,20 @@ Build options besides the address:
 - `PS2_IOPSTACK=1`: TCP/IP (lwIP) on the IOP instead of the EE, about twice as fast: on a PS2 slim, reads
   of about 1.8-1.9 MB/s against 0.87 MB/s, uploads of about 1.2 MB/s (network only: a `smbd-null*` file,
   SMB unsigned, wired PS2). The
-  IOP modules are built from ps2sdk's source with fixes that are not in ps2sdk yet (`patches/ps2sdk-*.patch`,
-  ps2sdk PRs #982, #983, #984) and larger buffers.
+  IOP modules (lwIP, its RPC server, the network adapter's driver and netman) are built from ps2sdk's source
+  with fixes that are not in ps2sdk yet (`patches/ps2sdk-*.patch`, ps2sdk PRs #982, #983, #984) and larger
+  buffers.
+- `PS2_OFFLOAD=1` (with `PS2_IOPSTACK=1`, in development): plain unsigned SMB2 READs are answered on the IOP,
+  without the EE. Reads of a `smbd-null*` file reach about 10.8 MB/s from a PS2 slim (wired, against about
+  11.9 MB/s that 100 Mbit/s carries): the IOP sends its own TCP segments straight to the network adapter
+  (`patches/ps2sdk-zgbulk-ps2ip-nm.patch`, `patches/ps2sdk-smap-ztxdirect.patch`). A file's data still goes
+  through lwIP for now.
 - `PS2_EXEC=1` (testing): a new build can be started from the network. Upload it to a share as
   `smbd-exec-NAME.elf` and read it, or log in as user `smbd-exec-NAME`; user `smbd-reload` starts
   `usb0:/ps2-smbd.elf`. No password is asked, so leave it out of a build for everyday use.
 - Files named `smbd-null*` read back as zeros and drop what is written to them, without using the drive,
-  to time the network alone in either direction.
+  to time the network alone in either direction. A file named `smbd-memlog*` (64 KiB, say) reads back as the
+  newest part of the log, which is also kept in memory.
 - `PS2_NOHDD=1` leaves out the hard drive's drivers (in PCSX2 without a drive image they wait a minute),
   `PS2_LOGFILE=usb0:/smbd-log.txt` writes the log to a file.
 

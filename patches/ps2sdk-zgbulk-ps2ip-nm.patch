@@ -1,0 +1,546 @@
+ps2-smbd's bulk path in ps2ip-nm.irx: a reply sent from here instead of by lwIP's TCP, its ACKs taken here
+(ps2ip.c, the comment at the bulk path). Its frames are built here from a header template, with the checksums
+from precomputed sums, and handed to our smap.irx directly (SmapTxDirect(), SmapRxPoll():
+patches/ps2sdk-smap-ztxdirect.patch); lwIP's snd_nxt and lastack follow the send, pure ACKs stop here.
+Exports 58 ps2ip_bulk_hook(), 59 ps2ip_bulk_stats() (counters; the last failed send), 60 ps2ip_bulk_send()
+(a header and data on a connection). The data is zeros for now (ps2-smbd's smbd-null files): about 10.8 MB/s
+from a PS2 slim.
+
+diff -ruN a/iop/tcpip/tcpip-netman/src/exports.tab b/iop/tcpip/tcpip-netman/src/exports.tab
+--- a/iop/tcpip/tcpip-netman/src/exports.tab
++++ b/iop/tcpip/tcpip-netman/src/exports.tab
+@@ -67,6 +67,9 @@
+ 	DECLARE_EXPORT(netif_set_link_down)	//55
+ 	DECLARE_EXPORT(tcpip_callback)
+ 	DECLARE_EXPORT(pbuf_coalesce)
++	DECLARE_EXPORT(ps2ip_bulk_hook)		/* ps2-smbd's bulk path */
++	DECLARE_EXPORT(ps2ip_bulk_stats)
++	DECLARE_EXPORT(ps2ip_bulk_send)
+ END_EXPORT_TABLE
+ 
+ void _retonly(void) {}
+\ No newline at end of file
+diff -ruN a/iop/tcpip/tcpip-netman/src/imports.lst b/iop/tcpip/tcpip-netman/src/imports.lst
+--- a/iop/tcpip/tcpip-netman/src/imports.lst
++++ b/iop/tcpip/tcpip-netman/src/imports.lst
+@@ -74,3 +74,8 @@
+ stdio_IMPORTS_start
+ I_printf
+ stdio_IMPORTS_end
++
++smap_IMPORTS_start
++I_SmapTxDirect
++I_SmapRxPoll
++smap_IMPORTS_end
+diff -ruN a/iop/tcpip/tcpip-netman/src/irx_imports.h b/iop/tcpip/tcpip-netman/src/irx_imports.h
+--- a/iop/tcpip/tcpip-netman/src/irx_imports.h
++++ b/iop/tcpip/tcpip-netman/src/irx_imports.h
+@@ -25,5 +25,6 @@
+ #include <thbase.h>
+ #include <thsemap.h>
+ #include <thmsgbx.h>
++#include "smap_direct.h"
+ 
+ #endif /* IOP_IRX_IMPORTS_H */
+diff -ruN a/iop/tcpip/tcpip-netman/src/ps2ip.c b/iop/tcpip/tcpip-netman/src/ps2ip.c
+--- a/iop/tcpip/tcpip-netman/src/ps2ip.c
++++ b/iop/tcpip/tcpip-netman/src/ps2ip.c
+@@ -28,6 +28,9 @@
+ #include "lwip/tcp.h"
+ #include "lwip/tcpip.h"
+ #include "lwip/priv/tcp_priv.h"	/* tcp_txnow() */
++#include "lwip/priv/sockets_priv.h"	/* ps2-smbd's bulk path: a socket's pcb */
++#include "lwip/api.h"
++#include "lwip/inet_chksum.h"
+ #include "lwip/prot/dhcp.h"
+ #include "lwip/netif.h"
+ #include "lwip/dhcp.h"
+@@ -262,8 +265,468 @@
+ 	pbuf_free(packet);
+ }
+ 
++/* ps2-smbd's bulk path: a reply sent from here instead of by lwIP's TCP, its ACKs taken here.
++   ps2ip_bulk_send() sends a stream (a header, then data) on a connection whose own sending lwIP has finished.
++   Its segments are built here from a header template (Ethernet, IP, TCP: the peer's MAC from lwIP's ARP table)
++   in a few aligned frame buffers and handed to the SMAP driver directly (SmapTxDirect(), our smap.irx), past
++   lwIP's output, netman's queue and the driver's thread; as many as the peer's window allows. lwIP's
++   snd_nxt/snd_lbb follow, so that what lwIP sends meanwhile (an ACK) has the right sequence number.
++   Incoming frames of the connection are looked at before lwIP (EnQRxPacket): their acknowledgement moves the
++   send on and lwIP's lastack with it; pure ACKs (the ACK flag alone, no data) stop here, the rest go on to
++   lwIP, which then finds nothing new acknowledged. lwIP's own queues stay empty, so it never resends this data:
++   three duplicate ACKs or a while without progress send it again from the first unacknowledged byte.
++   During the send the SMAP driver's thread leaves Tx and Rx to it: the ACKs come in by SmapRxPoll(). The data
++   is zeros for now (ps2-smbd's smbd-null files). */
++#include "smap_direct.h"
++
++#define BULK_MAX_INFLIGHT	(44 * 1460)	/* unacknowledged at most, the peer's window permitting */
++#define BULK_RTO_US		200000
++#define BULK_GIVEUP_US		5000000
++#define BULK_FRAMES		4		/* built, not yet taken by the driver */
++#define BULK_HDRS		(14 + 20 + 20)
++
++static struct
++{
++	struct tcp_pcb *volatile pcb;	/* the connection looked at */
++	volatile int active;		/* a bulk send runs on it */
++	volatile u32 una, max, wnd;	/* acknowledged up to; built up to; the peer's window */
++	volatile int dupacks, error;
++	u32 recover;			/* sent up to when last sent again: duplicate ACKs before una passes it are of that */
++	volatile u32 progress_us;	/* when una last moved */
++	volatile u32 acks;		/* una moves: the sender turns them into progress_us (no clock reads per ACK) */
++	u32 acks_seen;
++	u32 start, nxt, end;
++	u8 tmpl[BULK_HDRS] __attribute__((aligned(4)));
++	u8 pseudo[12] __attribute__((aligned(4)));
++	u16 ip_id;
++} Bulk;
++
++/* the sums (lwip_standard_chksum's) of the IP header and of the pseudo and TCP headers without the fields that
++   change per segment (BulkBuild()) */
++static u32 BulkIpBase, BulkTcpBase;
++
++/* a 16-bit field's value as it lies in memory (big endian) read as the IOP's halfword: the halfword to store,
++   and its term in the checksum's sum */
++static inline u32 BulkHalf(u32 v)
++{
++	return ((v & 0xff) << 8) | ((v >> 8) & 0xff);
++}
++
++/* frames built and waiting for the driver, oldest at head; their payload is zeros past dirty[] */
++static u8 BulkFrame[BULK_FRAMES][1520] __attribute__((aligned(64)));
++static u16 BulkFrameLen[BULK_FRAMES], BulkFrameDirty[BULK_FRAMES];
++static int BulkHead, BulkCount;
++
++static struct
++{
++	u32 pure_acks, eaten, acked, last_ack, have_ack, resent, timeouts;
++	u32 segs, full, waits, send_us, nolink;
++} BulkStats;
++
++/* the last bulk send that failed, kept past its connection: ps2ip_bulk_stats() with out[0] 0xFA11 */
++static u32 BulkFail[12];
++
++static void BulkRecordFail(u32 reason, u32 now)
++{
++	BulkFail[0] = reason;
++	BulkFail[1] = Bulk.start;
++	BulkFail[2] = Bulk.una;
++	BulkFail[3] = Bulk.nxt;
++	BulkFail[4] = Bulk.max;
++	BulkFail[5] = Bulk.end;
++	BulkFail[6] = Bulk.wnd;
++	BulkFail[7] = (u32)Bulk.dupacks << 16 | (u32)BulkCount;
++	BulkFail[8] = BulkStats.eaten;
++	BulkFail[9] = (u32)(int)(now - Bulk.progress_us);
++	BulkFail[10] = BulkStats.resent << 16 | BulkStats.timeouts;
++	BulkFail[11] = BulkStats.full << 16 | BulkStats.nolink;
++}
++
++static u32 BulkNowUs(void)
++{
++	iop_sys_clock_t clk;
++	u32 sec, usec;
++
++	GetSystemTime(&clk);
++	SysClock2USec(&clk, &sec, &usec);
++	return sec * 1000000 + usec;
++}
++
++static inline u32 be16_at(const u8 *p) { return (u32)p[0] << 8 | p[1]; }
++static inline u32 be32_at(const u8 *p) { return (u32)p[0] << 24 | (u32)p[1] << 16 | (u32)p[2] << 8 | p[3]; }
++static inline void put_be16(u8 *p, u32 v) { p[0] = (u8)(v >> 8); p[1] = (u8)v; }
++static inline void put_be32(u8 *p, u32 v) { p[0] = (u8)(v >> 24); p[1] = (u8)(v >> 16); p[2] = (u8)(v >> 8); p[3] = (u8)v; }
++
++/* microseconds since then: signed, since the SMAP thread may set a time after the caller's now */
++static inline int BulkSince(u32 now, u32 then)
++{
++	return (int)(now - then);
++}
++
++static inline u32 BulkFold(u32 a)
++{
++	a = (a >> 16) + (a & 0xffff);
++	return (a >> 16) + (a & 0xffff);
++}
++
++/* a frame of the connection: its acknowledgement taken; 1 when it was a pure ACK of a bulk send and is freed */
++static int BulkInput(struct pbuf *p)
++{
++	struct tcp_pcb *pcb = Bulk.pcb;
++	const u8 *f = (const u8 *)p->payload, *ip, *tcp;
++	u32 ihl, hlen, tot, ack, seq, win, remote;
++	int data, flags, pure;
++
++	if (pcb == NULL || p->len < 14 + 20 + 20 || be16_at(f + 12) != 0x0800)
++		return 0;
++	ip = f + 14;
++	ihl = (ip[0] & 15) * 4;
++	if ((ip[0] >> 4) != 4 || ip[9] != 6 /* TCP */ || ihl < 20 || p->len < 14 + ihl + 20)
++		return 0;
++	tcp = ip + ihl;
++	memcpy(&remote, ip + 12, 4);
++	if (be16_at(tcp + 2) != pcb->local_port || be16_at(tcp) != pcb->remote_port ||
++	    remote != ip_2_ip4(&pcb->remote_ip)->addr)
++		return 0;
++	tot = be16_at(ip + 2);
++	hlen = (tcp[12] >> 4) * 4;
++	data = (int)tot - (int)ihl - (int)hlen;
++	flags = tcp[13];
++	seq = be32_at(tcp + 4);
++	ack = be32_at(tcp + 8);
++	win = be16_at(tcp + 14);
++	pure = (flags & (TCP_SYN | TCP_FIN | TCP_RST | TCP_URG | TCP_ACK)) == TCP_ACK && data == 0;
++	if (pure)
++		BulkStats.pure_acks++;
++	if (flags & TCP_ACK) {
++		if (BulkStats.have_ack && TCP_SEQ_GT(ack, BulkStats.last_ack))
++			BulkStats.acked += ack - BulkStats.last_ack;
++		if (!BulkStats.have_ack || TCP_SEQ_GT(ack, BulkStats.last_ack))
++			BulkStats.last_ack = ack;
++		BulkStats.have_ack = 1;
++	}
++	if (!Bulk.active)
++		return 0;
++	if (flags & (TCP_RST | TCP_SYN)) {
++		BulkRecordFail((flags & TCP_RST) ? 3 : 4, BulkNowUs());
++		Bulk.error = 1;
++		return 0;
++	}
++	if (flags & TCP_ACK) {
++		if (TCP_SEQ_GT(ack, Bulk.una) && TCP_SEQ_LEQ(ack, Bulk.max)) {
++			/* lwIP's input runs in this thread (LWIP_TCPIP_CORE_LOCKING_INPUT), its timers only read these:
++			   aligned 32-bit stores without the core lock */
++			Bulk.una = ack;
++			Bulk.dupacks = 0;
++			Bulk.acks++;
++			pcb->lastack = ack;
++			pcb->snd_wnd = win;
++			if (win > pcb->snd_wnd_max)
++				pcb->snd_wnd_max = win;
++			pcb->snd_wl1 = seq;
++			pcb->snd_wl2 = ack;
++		} else if (pure && ack == Bulk.una && Bulk.una != Bulk.max && win == Bulk.wnd) {
++			Bulk.dupacks++;
++		}
++		Bulk.wnd = win;
++	}
++	if (!pure)
++		return 0;
++	BulkStats.eaten++;
++	pbuf_free(p);
++	return 1;
++}
++
++/* the header template and pseudo header for pcb: 0, or -1 when the peer's MAC is not known */
++static int BulkTemplate(struct tcp_pcb *pcb)
++{
++	int i;
++	struct eth_addr *mac = NULL;
++	const ip4_addr_t *ipret = NULL;
++	u8 *t = Bulk.tmpl, *ip = t + 14, *tcp = ip + 20;
++
++	if (etharp_find_addr(&NIF, ip_2_ip4(&pcb->remote_ip), &mac, &ipret) < 0 || mac == NULL)
++		return -1;
++	memset(t, 0, sizeof(Bulk.tmpl));
++	memcpy(t, mac->addr, 6);
++	memcpy(t + 6, NIF.hwaddr, 6);
++	put_be16(t + 12, 0x0800);
++	ip[0] = 0x45;
++	ip[1] = pcb->tos;
++	put_be16(ip + 6, 0x4000);	/* don't fragment */
++	ip[8] = pcb->ttl;
++	ip[9] = 6;			/* TCP */
++	memcpy(ip + 12, &ip_2_ip4(&pcb->local_ip)->addr, 4);
++	memcpy(ip + 16, &ip_2_ip4(&pcb->remote_ip)->addr, 4);
++	put_be16(tcp, pcb->local_port);
++	put_be16(tcp + 2, pcb->remote_port);
++	tcp[12] = (20 / 4) << 4;
++	memcpy(Bulk.pseudo, ip + 12, 8);
++	Bulk.pseudo[8] = 0;
++	Bulk.pseudo[9] = 6;
++	Bulk.pseudo[10] = Bulk.pseudo[11] = 0;
++	/* the sums of what does not change; each frame buffer keeps these headers for the whole send */
++	BulkIpBase = ps2ip_chksum(ip, 20);
++	BulkTcpBase = (u32)ps2ip_chksum(Bulk.pseudo, 12) + ps2ip_chksum(tcp, 20);
++	for (i = 0; i < BULK_FRAMES; i++)
++		memcpy(BulkFrame[i], t, BULK_HDRS);
++	return 0;
++}
++
++/* the segment of len bytes at seq into frame buffer i: the stream's header bytes first, then zeros. The headers
++   are there from BulkTemplate(): only the fields that change are written (halfwords: the frame is 64-byte
++   aligned, these are at even offsets), and the checksums are the precomputed sums plus those halfwords. */
++static void BulkBuild(int i, u32 seq, const u8 *hdr, u32 hdr_len, u32 len, u32 ack, u32 wnd, int last)
++{
++	u8 *f = BulkFrame[i], *ip = f + 14, *tcp = ip + 20, *d = tcp + 20;
++	u32 off = seq - Bulk.start, n = 0, sum, w;
++
++	if (off < hdr_len) {
++		n = LWIP_MIN(len, hdr_len - off);
++		memcpy(d, hdr + off, n);
++	}
++	if (BulkFrameDirty[i] > n)
++		memset(d + n, 0, BulkFrameDirty[i] - n);
++	BulkFrameDirty[i] = (u16)n;
++	/* IP: length, id, checksum */
++	w = BulkHalf(20 + 20 + len);
++	*(u16 *)(void *)(ip + 2) = (u16)w;
++	sum = BulkIpBase + w;
++	w = BulkHalf(Bulk.ip_id++);
++	*(u16 *)(void *)(ip + 4) = (u16)w;
++	sum += w;
++	*(u16 *)(void *)(ip + 10) = (u16)~BulkFold(sum);
++	/* TCP: seq, ack, flags, window; the pseudo header's length; the data's sum (zeros but for the header bytes) */
++	sum = BulkTcpBase;
++	w = BulkHalf(seq >> 16);
++	*(u16 *)(void *)(tcp + 4) = (u16)w;
++	sum += w;
++	w = BulkHalf(seq & 0xffff);
++	*(u16 *)(void *)(tcp + 6) = (u16)w;
++	sum += w;
++	w = BulkHalf(ack >> 16);
++	*(u16 *)(void *)(tcp + 8) = (u16)w;
++	sum += w;
++	w = BulkHalf(ack & 0xffff);
++	*(u16 *)(void *)(tcp + 10) = (u16)w;
++	sum += w;
++	w = (u32)(TCP_ACK | (last ? TCP_PSH : 0)) << 8;	/* the data offset (0x50) is in the base */
++	*(u16 *)(void *)(tcp + 12) = (u16)(0x50 | w);
++	sum += w;
++	w = BulkHalf(wnd);
++	*(u16 *)(void *)(tcp + 14) = (u16)w;
++	sum += w;
++	sum += BulkHalf(20 + len);
++	if (n)
++		sum += ps2ip_chksum(d, (int)n);
++	*(u16 *)(void *)(tcp + 16) = (u16)~BulkFold(sum);
++	BulkFrameLen[i] = (u16)(BULK_HDRS + len);
++}
++
++/* exported: send hdr_len bytes of hdr, then data_len zeros, on lwIP socket s. 0 when all is acknowledged; -2 when
++   it could not start (nothing sent: lwIP may send it instead), -1 when it failed on the way. */
++int ps2ip_bulk_send(int s, const void *hdr, u32 hdr_len, u32 data_len)
++{
++	struct lwip_sock *sock;
++	struct tcp_pcb *pcb;
++	u32 mss, last_rto = 0, t_start;
++	int waited, i;
++
++	/* lwIP's own sending on the connection first finished: its unacknowledged data is lwIP's to resend */
++	for (waited = 0;; waited++) {
++		LOCK_TCPIP_CORE();
++		sock = lwip_socket_dbg_get_socket(s);
++		pcb = (sock != NULL && sock->conn != NULL && NETCONNTYPE_GROUP(netconn_type(sock->conn)) == NETCONN_TCP) ?
++		          sock->conn->pcb.tcp : NULL;
++		if (pcb == NULL || pcb->state != ESTABLISHED) {
++			UNLOCK_TCPIP_CORE();
++			return -2;
++		}
++		if (pcb->unsent == NULL && pcb->unacked == NULL)
++			break;
++		UNLOCK_TCPIP_CORE();
++		if (waited >= 200)
++			return -2;
++		DelayThread(1000);
++	}
++	if (BulkTemplate(pcb) < 0) {
++		UNLOCK_TCPIP_CORE();
++		return -2;
++	}
++	Bulk.pcb = pcb;
++	Bulk.start = Bulk.nxt = Bulk.una = Bulk.max = pcb->snd_nxt;
++	Bulk.end = Bulk.start + hdr_len + data_len;
++	Bulk.wnd = pcb->snd_wnd;
++	Bulk.dupacks = 0;
++	Bulk.error = 0;
++	Bulk.recover = Bulk.start;
++	Bulk.acks_seen = Bulk.acks;
++	Bulk.progress_us = t_start = BulkNowUs();
++	last_rto = t_start - BULK_RTO_US - 1;
++	mss = pcb->mss;
++	BulkHead = BulkCount = 0;
++	Bulk.active = 1;
++	UNLOCK_TCPIP_CORE();
++
++	while (Bulk.una != Bulk.end && !Bulk.error) {
++		u32 una;
++		int progress = 0;
++		static u32 spins;
++
++		/* the SMAP driver's thread leaves Rx to us during the send: the ACKs come in here */
++		SmapRxPoll();
++		una = Bulk.una;
++
++		/* progress (una moved) since the last look: its time, for the timeouts below */
++		if (Bulk.acks != Bulk.acks_seen && (Bulk.dupacks >= 3 || (spins & 63) == 0 ||
++		                                    (BulkCount == 0 && Bulk.nxt == Bulk.max && una != Bulk.max))) {
++			Bulk.acks_seen = Bulk.acks;
++			Bulk.progress_us = BulkNowUs();
++		}
++		/* stuck at the driver (the FIFO never taking a frame) also ends in giving up */
++		if ((++spins & 1023) == 0 && BulkSince(BulkNowUs(), Bulk.progress_us) > BULK_GIVEUP_US) {
++			BulkRecordFail(2, BulkNowUs());
++			break;
++		}
++		/* after sending again from una, the ACKs of the first sending may have passed nxt: what is built is
++		   acknowledged already, go on from una */
++		if (TCP_SEQ_LT(Bulk.nxt, una)) {
++			BulkCount = 0;	/* the ring's head stays: the buffer before it may still be in a DMA */
++			Bulk.nxt = una;
++		}
++		/* duplicate ACKs while what was sent again arrives (each duplicate segment brings one) are no new loss */
++		if (Bulk.dupacks >= 3 && TCP_SEQ_LT(una, Bulk.recover))
++			Bulk.dupacks = 0;
++		if (Bulk.dupacks >= 3 || (BulkCount == 0 && Bulk.nxt == Bulk.max && una != Bulk.max)) {
++			u32 now = BulkNowUs();
++
++			if (BulkSince(now, Bulk.progress_us) > BULK_GIVEUP_US) {
++				BulkRecordFail(1, now);
++				break;
++			}
++			if (Bulk.dupacks >= 3 ||
++			    (BulkSince(now, Bulk.progress_us) > BULK_RTO_US && BulkSince(now, last_rto) > BULK_RTO_US)) {
++				/* again from the first unacknowledged byte: frames built but not sent are dropped */
++				if (Bulk.dupacks >= 3)
++					BulkStats.resent++;
++				else
++					BulkStats.timeouts++;
++				Bulk.dupacks = 0;
++				last_rto = now;
++				BulkCount = 0;
++				Bulk.nxt = una;
++				Bulk.recover = Bulk.max;
++			}
++		}
++		/* build what the window allows; snd_nxt first, so that the ACKs of these segments are taken */
++		/* the buffer just handed to the driver stays untouched until its DMA is finished (the next call): one
++		   buffer of the ring is never built into */
++		while (BulkCount < BULK_FRAMES - 1 && Bulk.nxt != Bulk.end) {
++			u32 len = LWIP_MIN(mss, Bulk.end - Bulk.nxt), limit = LWIP_MIN(Bulk.wnd, BULK_MAX_INFLIGHT);
++
++			if (Bulk.nxt + len - Bulk.una > limit)
++				break;
++			if (TCP_SEQ_GT(Bulk.nxt + len, Bulk.max)) {
++				Bulk.max = Bulk.nxt + len;
++				pcb->snd_nxt = pcb->snd_lbb = Bulk.max;	/* aligned stores, as in BulkInput() */
++			}
++			i = (BulkHead + BulkCount) % BULK_FRAMES;
++			BulkBuild(i, Bulk.nxt, (const u8 *)hdr, hdr_len, len, pcb->rcv_nxt,
++			          LWIP_MIN(pcb->rcv_ann_wnd, 0xffff), Bulk.nxt + len == Bulk.end);
++			Bulk.nxt += len;
++			BulkCount++;
++			BulkStats.segs++;
++			progress = 1;
++		}
++		/* to the driver, in order */
++		while (BulkCount > 0) {
++			void *frames[BULK_FRAMES];
++			unsigned short lens[BULK_FRAMES];
++			int n, k = 0;
++
++			for (n = 0; n < BulkCount && BulkHead + n < BULK_FRAMES; n++) {
++				frames[n] = BulkFrame[BulkHead + n];
++				lens[n] = BulkFrameLen[BulkHead + n];
++			}
++			k = SmapTxDirect(frames, lens, n);
++			if (k <= 0) {
++				/* no room now, or no link for the moment (the driver's link check): again, until giving up */
++				if (k < 0)
++					BulkStats.nolink++;
++				BulkStats.full++;
++				break;
++			}
++			BulkHead = (BulkHead + k) % BULK_FRAMES;
++			BulkCount -= k;
++			progress = 1;
++		}
++		if (Bulk.una == Bulk.end)
++			break;
++		if (progress || BulkCount > 0)
++			continue;	/* more to build, or the FIFO to empty */
++		/* the window is full: its ACKs come in only by polling (SmapRxPoll() above), so no sleeping; the IOP is
++		   the transfer's meanwhile */
++		BulkStats.waits++;
++	}
++	Bulk.active = 0;
++	SmapTxDirect(NULL, NULL, 0);	/* Tx is the SMAP driver's thread's again */
++	BulkStats.send_us += BulkNowUs() - t_start;
++	return Bulk.una == Bulk.end ? 0 : -1;
++}
++
++/* exported: look at the connection of lwIP socket s (on), or no more; 0, or -1 when s is not a TCP socket */
++int ps2ip_bulk_hook(int s, int on)
++{
++	struct lwip_sock *sock;
++	int result = -1;
++
++	LOCK_TCPIP_CORE();
++	sock = lwip_socket_dbg_get_socket(s);
++	if (!on) {
++		/* also when lwIP has freed the connection's pcb already (a reset): no pointer to it is kept */
++		if (!Bulk.active && (sock == NULL || sock->conn == NULL || sock->conn->pcb.tcp == NULL ||
++		                     Bulk.pcb == sock->conn->pcb.tcp))
++			Bulk.pcb = NULL;
++		result = 0;
++	} else if (!Bulk.active && sock != NULL && sock->conn != NULL &&
++	           NETCONNTYPE_GROUP(netconn_type(sock->conn)) == NETCONN_TCP && sock->conn->pcb.tcp != NULL) {
++		memset(&BulkStats, 0, sizeof(BulkStats));
++		Bulk.pcb = sock->conn->pcb.tcp;
++		result = 0;
++	}
++	UNLOCK_TCPIP_CORE();
++	return result;
++}
++
++/* exported: the counters, 12 u32 (out): pure ACKs, of them taken here, bytes acknowledged, segments sent, times
++   the FIFO was full, waits for the window, microseconds sending, sent again (duplicate ACKs), timeouts, no link;
++   or with out[0] 0xFA11 the record of the last bulk send that failed (BulkRecordFail()), then cleared */
++void ps2ip_bulk_stats(u32 *out)
++{
++	if (out[0] == 0xFA11) {
++		memcpy(out, BulkFail, sizeof(BulkFail));
++		memset(BulkFail, 0, sizeof(BulkFail));
++		return;
++	}
++	LOCK_TCPIP_CORE();
++	memset(out, 0, 12 * sizeof(u32));
++	out[0] = BulkStats.pure_acks;
++	out[1] = BulkStats.eaten;
++	out[2] = BulkStats.acked;
++	out[3] = BulkStats.segs;
++	out[4] = BulkStats.full;
++	out[5] = BulkStats.waits;
++	out[6] = BulkStats.send_us;
++	out[7] = BulkStats.resent;
++	out[8] = BulkStats.timeouts;
++	out[9] = BulkStats.nolink;
++	UNLOCK_TCPIP_CORE();
++}
++
+ static void EnQRxPacket(void *packet)
+ {
++	if (Bulk.pcb != NULL && BulkInput((struct pbuf *)packet))
++		return;
+ 	ps2ip_input(packet, &NIF);
+ }
+ 
+diff -ruN a/iop/tcpip/tcpip-netman/src/smap_direct.h b/iop/tcpip/tcpip-netman/src/smap_direct.h
+--- a/iop/tcpip/tcpip-netman/src/smap_direct.h
++++ b/iop/tcpip/tcpip-netman/src/smap_direct.h
+@@ -0,0 +1,16 @@
++/* ps2-smbd's direct transmit in our smap.irx (export 4 of its smap table; patches/ps2sdk-smap-ztxdirect.patch) */
++#ifndef SMAP_DIRECT_H
++#define SMAP_DIRECT_H
++
++#include <types.h>
++#include <irx.h>
++
++extern int SmapTxDirect(void *const *frames, const unsigned short *lengths, int count);
++extern int SmapRxPoll(void);
++
++#define smap_IMPORTS_start DECLARE_IMPORT_TABLE(smap, 1, 1)
++#define smap_IMPORTS_end END_IMPORT_TABLE
++#define I_SmapTxDirect DECLARE_IMPORT(4, SmapTxDirect)
++#define I_SmapRxPoll DECLARE_IMPORT(5, SmapRxPoll)
++
++#endif

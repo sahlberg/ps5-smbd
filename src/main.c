@@ -31,6 +31,33 @@
 /* opened in main() before the other threads start, which log too */
 static FILE *g_trace_log;
 
+#ifdef _EE
+/* The PS2's log in memory as well: a file named smbd-memlog* reads back as this instead of its content
+   (src/fs.c), so the log is there without a log host or slow writes to the USB drive. The newest
+   SMBD_MEMLOG_SIZE bytes; memlog_total counts all, so a reader sees where it wrapped. */
+#define SMBD_MEMLOG_SIZE 65536
+static char memlog[SMBD_MEMLOG_SIZE];
+static unsigned long memlog_total;
+
+static void memlog_add(const char *text, size_t len)
+{
+	while (len--)
+		memlog[memlog_total++ % SMBD_MEMLOG_SIZE] = *text++;
+}
+
+/* len bytes of the log from offset (oldest first, zeros past its end) into buf */
+void smbd_memlog_read(unsigned char *buf, size_t len, unsigned long long offset)
+{
+	unsigned long start = memlog_total > SMBD_MEMLOG_SIZE ? memlog_total - SMBD_MEMLOG_SIZE : 0;
+
+	for (size_t i = 0; i < len; i++) {
+		unsigned long long at = start + offset + i;
+
+		buf[i] = at < memlog_total ? (unsigned char)memlog[at % SMBD_MEMLOG_SIZE] : 0;
+	}
+}
+#endif
+
 void smbd_log(const char *fmt, ...)
 {
 	char line[512];
@@ -47,6 +74,16 @@ void smbd_log(const char *fmt, ...)
 		fprintf(g_trace_log, "%ld %s\n", (long)time(NULL), line);
 		fflush(g_trace_log);
 	}
+#ifdef _EE
+	{
+		char stamp[24];
+		int n = snprintf(stamp, sizeof(stamp), "%lu ", (unsigned long)clock() * 1000 / CLOCKS_PER_SEC);
+
+		memlog_add(stamp, (size_t)n);
+		memlog_add(line, strlen(line));
+		memlog_add("\n", 1);
+	}
+#endif
 #ifdef SMBD_PS2_LOGHOST
 	ps2_log_udp(line);
 #endif
@@ -108,6 +145,9 @@ static void on_new_client(struct smb2_context *smb2, void *cb_data)
 	smb2_set_version(smb2, SMB2_VERSION_ANY3);
 	smb2_register_error_callback(smb2, on_error);
 	set_socket_buffers(smb2_get_fd(smb2));
+#ifdef SMBD_PS2_OFFLOAD
+	ps2_offload_connection((int)smb2_get_fd(smb2));
+#endif
 	if (smbd_trace)
 #ifdef _EE
 		smbd_log("connection %p: socket %d, heap %lu KiB", (void *)smb2, (int)smb2_get_fd(smb2),

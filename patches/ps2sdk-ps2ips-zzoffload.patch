@@ -1,0 +1,1128 @@
+ps2-smbd's SMB2 offload in ps2ips.irx (not in ps2sdk): for a socket the EE enables (PS2IPS_ID_OFFLOAD,
+ps2ip_offload()), ps2ips reads the TCP stream itself, splits it into SMB2 PDUs and follows the EE's
+replies. Plain unsigned READs of files the EE has registered (OFFLOAD_OP_REGISTER: FileId, SessionId,
+TreeId and the file's iomanX fd, or zeros) are answered on the IOP and never reach the EE; everything else
+goes to the EE unchanged (iop/tcpip/tcpips/src/offload.c). Zeros go out by ps2ip-nm's bulk path
+(ps2ip_bulk_send(), patches/ps2sdk-zgbulk-ps2ip-nm.patch), a file's data through lwIP's send().
+- select() advances such sockets and reports them readable only for bytes meant for the EE.
+- "Nothing now" reaches the EE's recv() as EAGAIN (the ps2ips glue made every failure ENFILE).
+- A connection the offload found reset keeps reporting ECONNRESET through getsockopt(SO_ERROR): lwIP hands
+  the error out once, and the EE, which asks for it to tell a reset from a recv() that would only block,
+  retried forever and kept the client's slot.
+- The RPC thread runs below the SMAP driver's (0x30, ps2sdk's 0x1e): above it, the CPU and the wire took
+  turns.
+Applies after the other ps2sdk-ps2ips-* patches.
+
+diff -ruN a/common/include/ps2ip_rpc.h b/common/include/ps2ip_rpc.h
+--- a/common/include/ps2ip_rpc.h
++++ b/common/include/ps2ip_rpc.h
+@@ -46,6 +46,40 @@
+     PS2IPS_ID_COUNT
+ };
+ 
++/* ps2-smbd's extension (not in ps2sdk): the SMB2 offload in ps2ips.irx (iop/tcpip/tcpips/src/offload.c).
++   The reply is the offload_pkt, op replaced by the result (0 or -1) and arg by the operation's output. */
++#define PS2IPS_ID_OFFLOAD 0x81
++
++#define OFFLOAD_OP_ENABLE	1	/* inspect the SMB2 stream on socket */
++#define OFFLOAD_OP_REGISTER	2	/* answer READs of a file here: arg is an offload_register_arg */
++#define OFFLOAD_OP_UNREGISTER	3	/* no longer: arg is the FileId (16 bytes) */
++#define OFFLOAD_OP_STATS	4	/* the socket's counters: arg becomes an offload_stats */
++#define OFFLOAD_OP_BULK		5	/* ps2ip-nm's bulk path: arg becomes its counters (12 u32), or with arg's first u32
++				   0xFA11 the record of the last bulk send that failed (and is cleared) */
++
++typedef struct
++{
++    s32 op;
++    s32 socket;
++    u8 arg[48];
++} offload_pkt;
++
++typedef struct
++{
++    u8 file_id[16];
++    u8 session_id[8];   /* as in the SMB2 header (little endian) */
++    u8 tree_id[4];
++    s32 fd;             /* the file's iomanX fd; -1: zeros */
++} offload_register_arg;
++
++typedef struct
++{
++    u32 reads;          /* READs answered on the IOP */
++    u32 read_kb;
++    u32 passed;         /* PDUs passed on to the EE */
++    u32 errors;         /* drive errors in answered READs */
++} offload_stats;
++
+ typedef struct
+ {
+     s32 domain;
+diff -ruN a/ee/rpc/tcpips/include/ps2ips.h b/ee/rpc/tcpips/include/ps2ips.h
+--- a/ee/rpc/tcpips/include/ps2ips.h
++++ b/ee/rpc/tcpips/include/ps2ips.h
+@@ -28,6 +28,9 @@
+ 
+ extern int ps2ip_init(void);
+ extern void ps2ip_deinit(void);
++/* ps2-smbd's extension: the SMB2 offload in ps2ips.irx (OFFLOAD_OP_* in ps2ip_rpc.h), on a socket (its IOP
++   fd); arg/arglen: the operation's argument (at most 48 bytes), replaced by its output. Returns 0 or -1. */
++extern int ps2ip_offload(int op, int iop_socket, void *arg, int arglen);
+ 
+ #ifdef __cplusplus
+ }
+diff -ruN a/ee/rpc/tcpips/src/ps2ipc.c b/ee/rpc/tcpips/src/ps2ipc.c
+--- a/ee/rpc/tcpips/src/ps2ipc.c
++++ b/ee/rpc/tcpips/src/ps2ipc.c
+@@ -117,6 +117,37 @@
+ 	memset(&_ps2ip, 0, sizeof(_ps2ip));
+ }
+ 
++int ps2ip_offload(int op, int iop_socket, void *arg, int arglen)
++{
++	offload_pkt *pkt = (offload_pkt *)_rpc_buffer.buffer;
++	int result;
++
++	if(!_ps2ip.server || arglen < 0 || arglen > (int)sizeof(pkt->arg)) return -1;
++
++	WaitSema(lock_sema);
++
++	memset(pkt, 0, sizeof(*pkt));
++	pkt->op = op;
++	pkt->socket = iop_socket;
++	if (arglen)
++		memcpy(pkt->arg, arg, arglen);
++
++	if (sceSifCallRpc(&_ps2ip, PS2IPS_ID_OFFLOAD, 0, (void*)pkt, sizeof(offload_pkt),
++				(void*)pkt, sizeof(offload_pkt), NULL, NULL) < 0)
++	{
++		SignalSema(lock_sema);
++		return -1;
++	}
++
++	result = pkt->op;
++	if (arglen)
++		memcpy(arg, pkt->arg, arglen);
++
++	SignalSema(lock_sema);
++
++	return result;
++}
++
+ int ps2ipc_accept(int s, struct sockaddr *addr, int *addrlen)
+ {
+ 	int result;
+diff -ruN a/ee/rpc/tcpips/src/ps2ipc_ps2sdk.c b/ee/rpc/tcpips/src/ps2ipc_ps2sdk.c
+--- a/ee/rpc/tcpips/src/ps2ipc_ps2sdk.c
++++ b/ee/rpc/tcpips/src/ps2ipc_ps2sdk.c
+@@ -175,6 +175,11 @@
+     }
+ 
+     res = ps2ipc_recv(fd, mem, len, flags);
++    /* ps2-smbd: ps2ips.irx's SMB2 offload had nothing for us now (iop/tcpip/tcpips/src/offload.h) */
++    if (res == -11)
++    {
++        return -EAGAIN;
++    }
+     if (res < 0)
+     {
+         return -ENFILE;
+diff -ruN a/iop/tcpip/tcpips/Makefile b/iop/tcpip/tcpips/Makefile
+--- a/iop/tcpip/tcpips/Makefile
++++ b/iop/tcpip/tcpips/Makefile
+@@ -29,7 +29,7 @@
+ 	system/threadman \
+ 	tcpip/tcpip
+ 
+-IOP_OBJS = ps2ips.o imports.o
++IOP_OBJS = ps2ips.o offload.o imports.o
+ 
+ include $(PS2SDKSRC)/Defs.make
+ include $(PS2SDKSRC)/iop/Rules.bin.make
+diff -ruN a/iop/tcpip/tcpips/src/bulk_min.h b/iop/tcpip/tcpips/src/bulk_min.h
+--- a/iop/tcpip/tcpips/src/bulk_min.h
++++ b/iop/tcpip/tcpips/src/bulk_min.h
+@@ -0,0 +1,17 @@
++/* ps2-smbd's bulk path in our ps2ip-nm.irx (exports 58, 59 of its ps2ip table; not in ps2sdk) */
++#ifndef BULK_MIN_H
++#define BULK_MIN_H
++
++#include <types.h>
++#include <irx.h>
++
++extern int ps2ip_bulk_hook(int s, int on);
++extern void ps2ip_bulk_stats(u32 *out);
++/* hdr_len bytes of hdr, then data_len zeros: 0 acknowledged, -2 not started (nothing sent), -1 failed */
++extern int ps2ip_bulk_send(int s, const void *hdr, u32 hdr_len, u32 data_len);
++
++#define I_ps2ip_bulk_hook DECLARE_IMPORT(58, ps2ip_bulk_hook)
++#define I_ps2ip_bulk_stats DECLARE_IMPORT(59, ps2ip_bulk_stats)
++#define I_ps2ip_bulk_send DECLARE_IMPORT(60, ps2ip_bulk_send)
++
++#endif
+diff -ruN a/iop/tcpip/tcpips/src/imports.lst b/iop/tcpip/tcpips/src/imports.lst
+--- a/iop/tcpip/tcpips/src/imports.lst
++++ b/iop/tcpip/tcpips/src/imports.lst
+@@ -3,6 +3,7 @@
+ I_CreateThread
+ I_StartThread
+ I_GetThreadId
++I_DelayThread
+ thbase_IMPORTS_end
+ 
+ stdio_IMPORTS_start
+@@ -50,6 +51,9 @@
+ I_lwip_select
+ I_lwip_ioctl
+ I_ps2ip_getconfig
++I_ps2ip_bulk_hook
++I_ps2ip_bulk_stats
++I_ps2ip_bulk_send
+ I_ps2ip_setconfig
+ #ifdef PS2IP_DNS
+ I_lwip_gethostbyname
+@@ -57,3 +61,9 @@
+ I_dns_getserver
+ #endif
+ ps2ip_IMPORTS_end
++
++iomanX_IMPORTS_start
++I_iomanX_read
++I_iomanX_lseek64
++I_iomanX_lseek
++iomanX_IMPORTS_end
+diff -ruN a/iop/tcpip/tcpips/src/iomanx_min.h b/iop/tcpip/tcpips/src/iomanx_min.h
+--- a/iop/tcpip/tcpips/src/iomanx_min.h
++++ b/iop/tcpip/tcpips/src/iomanx_min.h
+@@ -0,0 +1,19 @@
++/* The two iomanX calls offload.c needs, without iomanX.h: its inline read()/write()/close() would clash
++   with lwIP's socket names. */
++#ifndef IOMANX_MIN_H
++#define IOMANX_MIN_H
++
++#include <types.h>
++#include <irx.h>
++
++extern int iomanX_read(int fd, void *ptr, int size);
++extern s64 iomanX_lseek64(int fd, s64 offset, int whence);
++extern int iomanX_lseek(int fd, int offset, int whence);
++
++#define iomanX_IMPORTS_start DECLARE_IMPORT_TABLE(iomanx, 1, 1)
++#define iomanX_IMPORTS_end END_IMPORT_TABLE
++#define I_iomanX_read DECLARE_IMPORT(6, iomanX_read)
++#define I_iomanX_lseek64 DECLARE_IMPORT(30, iomanX_lseek64)
++#define I_iomanX_lseek DECLARE_IMPORT(8, iomanX_lseek)
++
++#endif
+diff -ruN a/iop/tcpip/tcpips/src/irx_imports.h b/iop/tcpip/tcpips/src/irx_imports.h
+--- a/iop/tcpip/tcpips/src/irx_imports.h
++++ b/iop/tcpip/tcpips/src/irx_imports.h
+@@ -23,5 +23,7 @@
+ #include "stdio.h"
+ #include "sysclib.h"
+ #include "thbase.h"
++#include "iomanx_min.h"
++#include "bulk_min.h"
+ 
+ #endif /* IOP_IRX_IMPORTS_H */
+diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
+--- a/iop/tcpip/tcpips/src/offload.c
++++ b/iop/tcpip/tcpips/src/offload.c
+@@ -0,0 +1,685 @@
++/*
++ * ps2-smbd's SMB2 offload (not in ps2sdk). For a socket the EE has enabled, ps2ips reads the TCP stream
++ * itself and splits it into SMB2 PDUs (a 4-byte length, the 64-byte header, the command's fixed part).
++ * A plain READ of a file the EE has registered is answered here, from the drive (iomanX), and never
++ * reaches the EE; everything else is passed on, unchanged and in order, to the EE's recv(). The EE's own
++ * replies (send()) are followed, so that a reply made here never lands inside one of the EE's.
++ *
++ * Plain READ: one PDU (not in a compound), unsigned, not encrypted (no transform header), synchronous,
++ * no RDMA channel, of a registered FileId with the same SessionId and TreeId. Signed requests go to the
++ * EE, which signs its replies (libsmb2 signs the replies to signed requests).
++ *
++ * Replies are made as libsmb2's server makes them: the request's MessageId, TreeId and SessionId, the
++ * credits the client asked for (0xffff above 0xf000), its credit charge (at least 1), ProcessId 0xFEFF.
++ *
++ * A reply of zeros (ps2-smbd's smbd-null test files) goes out by ps2ip-nm's bulk path (ps2ip_bulk_send():
++ * its own TCP segments straight to the SMAP driver, about 10.8 MB/s); a file's data, for now, through lwIP's
++ * send(), blocking for the reply.
++ */
++#include <types.h>
++#include <sysclib.h>
++#include <thbase.h>
++#include <ps2ip.h>
++#include <ps2ip_rpc.h>
++#include "iomanx_min.h"
++#include "bulk_min.h"
++#include "offload.h"
++
++#define OFFLOAD_SOCKETS		MEMP_NUM_NETCONN
++#define OFFLOAD_FILES		32			/* registered files, all sockets */
++#define NB_HDR			4			/* the NetBIOS session message length */
++#define SMB2_HDR		64
++#define READ_REQ		49			/* a READ request's fixed part */
++#define PEEK_MAX		(NB_HDR + SMB2_HDR + READ_REQ)
++#define READ_PAD_MAX		16			/* a client may pad a READ (libsmb2's: to 8 bytes) */
++#define SEND_WAIT_US		1000
++#define SEND_STALL_MAX		5000			/* 1 ms waits without progress: 5 s, then give up */
++#define READ_MAX		(8 * 1024 * 1024)	/* larger READs go to the EE */
++#define BATCH_WAIT_US		1000
++#define CHUNK			16384
++#define MIN(a, b)		(((a) < (b)) ? (a) : (b))
++
++#define SMB2_READ_CMD		0x0008
++#define SMB2_CLOSE_CMD		0x0006
++#define FLAG_REPLY		0x00000001
++#define FLAG_ASYNC		0x00000002
++#define FLAG_RELATED		0x00000004
++#define FLAG_SIGNED		0x00000008
++#define STATUS_END_OF_FILE	0xC0000011
++#define STATUS_UNEXPECTED_IO	0xC00000E9
++
++struct off_file {
++	int used;
++	int socket;
++	u8 file_id[16];
++	u8 session_id[8];
++	u8 tree_id[4];
++	int fd;					/* iomanX fd; -1: zeros (ps2-smbd's smbd-null test files) */
++};
++
++struct off_sock {
++	int enabled;
++	/* input: the start of the next PDU, being collected to decide on it */
++	u8 hdr[PEEK_MAX];
++	int hdr_have, hdr_need;
++	u32 pdu_total;
++	int deferred;				/* hdr holds a READ to answer once the EE's reply is out */
++	int closed;				/* recv() gave 0 or an error: the EE gets it once its bytes are taken */
++	int closed_ret;
++	/* input passed on: collected bytes not yet taken by the EE, then the rest of the PDU */
++	u8 stage[PEEK_MAX];
++	int stage_pos, stage_len;
++	u32 fwd_left;
++	u32 skip_left;				/* padding after a READ answered here, still to drop */
++	/* output: the EE's reply being sent, bytes left of it (0: between replies) */
++	u8 out_nb[NB_HDR];
++	int out_nb_have;
++	u32 out_left;
++	/* counters, for OFFLOAD_OP_STATS */
++	u32 reads, read_kb, passed, errors;
++};
++
++static struct off_sock socks[OFFLOAD_SOCKETS];
++static struct off_file files[OFFLOAD_FILES];
++static u8 out_buf[NB_HDR + SMB2_HDR + 16 + CHUNK] __attribute__((aligned(64)));
++static int out_zeroed = -1;			/* out_buf's data part holds zeros up to this length */
++
++static struct off_sock *sock_of(int s)
++{
++	if (s < 0 || s >= OFFLOAD_SOCKETS || !socks[s].enabled)
++		return NULL;
++	return &socks[s];
++}
++
++/* differ() is not among ps2ips' imports */
++static int differ(const u8 *a, const u8 *b, int n)
++{
++	while (n-- > 0)
++		if (*a++ != *b++)
++			return 1;
++	return 0;
++}
++
++static u16 le16(const u8 *p) { return (u16)(p[0] | p[1] << 8); }
++static u32 le32(const u8 *p) { return (u32)p[0] | (u32)p[1] << 8 | (u32)p[2] << 16 | (u32)p[3] << 24; }
++static void put16(u8 *p, u16 v) { p[0] = (u8)v; p[1] = (u8)(v >> 8); }
++static void put32(u8 *p, u32 v) { p[0] = (u8)v; p[1] = (u8)(v >> 8); p[2] = (u8)(v >> 16); p[3] = (u8)(v >> 24); }
++
++int offload_enabled(int s)
++{
++	return sock_of(s) != NULL;
++}
++
++/* there are bytes for the EE here, or the end of the connection it has not seen yet */
++int offload_has_pending(int s)
++{
++	struct off_sock *st = sock_of(s);
++
++	return st && (st->stage_pos < st->stage_len || (st->closed && !st->fwd_left));
++}
++
++/* the connection failed (reset), as the offload found it: lwIP hands its error out once (SO_ERROR), and the
++   offload took it, so ps2ips' getsockopt() keeps reporting it from here; the EE asks for it to tell a reset
++   from a recv() that would only block, and took that for the latter and tried again forever */
++int offload_failed(int s)
++{
++	struct off_sock *st = sock_of(s);
++
++	return st && st->closed && st->closed_ret < 0;
++}
++
++/* lwIP's readability of s means bytes for the EE (the rest of a PDU it is taking) */
++int offload_lwip_is_ee(int s)
++{
++	struct off_sock *st = sock_of(s);
++
++	return !st || st->fwd_left > 0;
++}
++
++void offload_reset(int s)
++{
++	int i;
++
++	if (s < 0 || s >= OFFLOAD_SOCKETS)
++		return;
++	if (socks[s].enabled)
++		ps2ip_bulk_hook(s, 0);
++	memset(&socks[s], 0, sizeof(socks[s]));
++	for (i = 0; i < OFFLOAD_FILES; i++)
++		if (files[i].used && files[i].socket == s)
++			files[i].used = 0;
++}
++
++static struct off_file *file_of(int s, const u8 *file_id)
++{
++	int i;
++
++	for (i = 0; i < OFFLOAD_FILES; i++)
++		if (files[i].used && files[i].socket == s && !differ(files[i].file_id, file_id, 16))
++			return &files[i];
++	return NULL;
++}
++
++/* the connection failed (lwIP hands its error out once: after that, only the bounds below stop a loop) */
++static int sock_failed(int s)
++{
++	int err = 0, elen = sizeof(err);
++
++	return getsockopt(s, SOL_SOCKET, SO_ERROR, &err, &elen) < 0 || err != 0;
++}
++
++/* A reply is sent blocking: lwIP then wakes this thread as each ACK makes room, where waiting in turns lost
++   time between ACKs (or, waiting in select(), spun: lwIP reports room by bytes while send() may still fail
++   for want of segments). The EE's sockets are non-blocking; this sets s blocking for one reply, with a send
++   timeout for a client that stops reading (ps2ip-nm.irx built with LWIP_SO_SNDTIMEO), and back. */
++#define REPLY_TIMEOUT_S		5
++
++static void reply_mode(int s, int blocking)
++{
++	int nonblocking = !blocking;
++	struct timeval tv;
++
++	tv.tv_sec = blocking ? REPLY_TIMEOUT_S : 0;
++	tv.tv_usec = 0;
++	setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
++	ioctlsocket(s, FIONBIO, &nonblocking);
++}
++
++/* all of len on s, waiting for room in lwIP's send buffer; 0, or -1 when the connection failed */
++static int send_all(int s, const u8 *p, int len)
++{
++	int stalls = 0;
++
++	while (len > 0) {
++		int n = send(s, (void *)p, len, 0);
++
++		if (n > 0) {
++			p += n;
++			len -= n;
++			stalls = 0;
++		} else {
++			/* Not select() for writability: lwIP reports room by bytes, and send() may still fail for
++			   want of segments, so that loop spins, and above lwIP's thread it starves lwIP itself
++			   (the PS2 stopped answering even pings). Sleeping lets lwIP send and take the ACKs. */
++			if (sock_failed(s) || ++stalls > SEND_STALL_MAX)
++				return -1;
++			DelayThread(SEND_WAIT_US);
++		}
++	}
++	return 0;
++}
++
++/* the reply's NetBIOS length and SMB2 header in out_buf, from the request in hdr */
++static void make_header(const u8 *req, u32 status, u32 body_len)
++{
++	u8 *h = out_buf + NB_HDR;
++	u32 total = SMB2_HDR + body_len;
++	u16 charge = le16(req + 6), credits = le16(req + 14);
++
++	out_buf[0] = 0;
++	out_buf[1] = (u8)(total >> 16);
++	out_buf[2] = (u8)(total >> 8);
++	out_buf[3] = (u8)total;
++	memset(h, 0, SMB2_HDR);
++	h[0] = 0xFE; h[1] = 'S'; h[2] = 'M'; h[3] = 'B';
++	put16(h + 4, SMB2_HDR);
++	put16(h + 6, charge ? charge : 1);
++	put32(h + 8, status);
++	put16(h + 12, SMB2_READ_CMD);
++	put16(h + 14, credits > 0xf000 ? 0xffff : credits);
++	put32(h + 16, FLAG_REPLY);
++	memcpy(h + 24, req + 24, 8);		/* MessageId */
++	put32(h + 32, 0xFEFF);			/* ProcessId */
++	memcpy(h + 36, req + 36, 4);		/* TreeId */
++	memcpy(h + 40, req + 40, 8);		/* SessionId */
++}
++
++static void send_error(int s, const u8 *req, u32 status)
++{
++	u8 *b = out_buf + NB_HDR + SMB2_HDR;
++
++	make_header(req, status, 9);
++	memset(b, 0, 9);
++	put16(b, 9);
++	send_all(s, out_buf, NB_HDR + SMB2_HDR + 9);
++}
++
++static int answer_read_nb(int s, struct off_sock *st, struct off_file *f);
++
++/* the file's position: iomanX_lseek64(), or iomanX_lseek() for a device without it (the memory cards); offset
++   or -1 */
++static s64 file_seek(int fd, s64 offset, int whence)
++{
++	s64 r = iomanX_lseek64(fd, offset, whence);
++
++	if (r >= 0 || offset > 0x7fffffff)
++		return r;
++	return iomanX_lseek(fd, (int)offset, whence);
++}
++
++/* Answer the READ in st->hdr: the data from the drive (or zeros), or an error. 0, or -1 when the file could
++   not be read here and nothing was sent: the READ is then the EE's. */
++static int answer_read(int s, struct off_sock *st, struct off_file *f)
++{
++	int r;
++
++	reply_mode(s, 1);
++	r = answer_read_nb(s, st, f);
++	reply_mode(s, 0);
++	return r;
++}
++
++static int answer_read_nb(int s, struct off_sock *st, struct off_file *f)
++{
++	const u8 *req = st->hdr + NB_HDR, *rd = req + SMB2_HDR;
++	u32 length = le32(rd + 4), offset_lo = le32(rd + 8), offset_hi = le32(rd + 12);
++	s64 offset = (s64)(((u64)offset_hi << 32) | offset_lo);
++	u8 *body = out_buf + NB_HDR + SMB2_HDR, *data = body + 16;
++	u32 have, sent = 0;
++	int first;
++
++	/* the first piece goes out with the header; its length decides the reply's */
++	first = MIN(length, CHUNK);
++	if (f->fd >= 0) {
++		if (file_seek(f->fd, offset, 0 /* SEEK_SET */) != offset) {
++			st->errors++;
++			return -1;
++		}
++		first = iomanX_read(f->fd, data, first);
++		if (first < 0) {
++			st->errors++;
++			return -1;
++		}
++		if (first == 0) {
++			send_error(s, req, STATUS_END_OF_FILE);
++			return 0;
++		}
++		out_zeroed = -1;
++		if ((u32)first < MIN(length, CHUNK))
++			length = first;		/* the file ends here */
++		/* the rest may end early too: the length in the header must hold, so find the file's end now */
++		else if (length > (u32)first) {
++			s64 end = file_seek(f->fd, 0, 2 /* SEEK_END */);
++
++			if (end < offset + first || file_seek(f->fd, offset + first, 0) != offset + first) {
++				send_error(s, req, STATUS_UNEXPECTED_IO);
++				st->errors++;
++				return 0;
++			}
++			if ((s64)length > end - offset)
++				length = (u32)(end - offset);
++		}
++	} else {
++		/* zeros, as the EE answers an smbd-null file: the length asked for, whatever the file's size. Sent by
++		   ps2ip-nm's bulk path, past lwIP's TCP, when it can (-2: it did not start, nothing was sent) */
++		int r;
++
++		make_header(req, 0, 16 + length);
++		memset(body, 0, 16);
++		put16(body, 17);
++		body[2] = NB_HDR + SMB2_HDR + 16 - NB_HDR;	/* DataOffset: 80 */
++		put32(body + 4, length);
++		r = ps2ip_bulk_send(s, out_buf, NB_HDR + SMB2_HDR + 16, length);
++		if (r != -2) {
++			out_zeroed = -1;
++			if (r == 0) {
++				st->reads++;
++				st->read_kb += length >> 10;
++			} else {
++				st->errors++;
++			}
++			return 0;
++		}
++		if (out_zeroed < first) {
++			memset(data, 0, first);
++			out_zeroed = first;
++		}
++	}
++	make_header(req, 0, 16 + length);
++	memset(body, 0, 16);
++	put16(body, 17);
++	body[2] = NB_HDR + SMB2_HDR + 16 - NB_HDR;	/* DataOffset: 80 */
++	put32(body + 4, length);
++	if (send_all(s, out_buf, NB_HDR + SMB2_HDR + 16 + first) < 0)
++		return 0;
++	sent = first;
++	while (sent < length) {
++		have = MIN(length - sent, CHUNK);
++		if (f->fd >= 0) {
++			int n = iomanX_read(f->fd, data, have);
++
++			if (n <= 0) {
++				/* the reply's length was promised: zeros for what the drive did not give */
++				memset(data, 0, have);
++				out_zeroed = -1;
++				st->errors++;
++			} else if ((u32)n < have) {
++				memset(data + n, 0, have - n);
++			}
++		} else if (out_zeroed < (int)have) {
++			memset(data, 0, have);
++			out_zeroed = have;
++		}
++		if (send_all(s, data, have) < 0)
++			return 0;
++		sent += have;
++	}
++	st->reads++;
++	st->read_kb += length >> 10;
++	return 0;
++}
++
++/* the PDU starting in st->hdr is a READ to answer here: its file, or NULL */
++static struct off_file *read_to_answer(int s, struct off_sock *st)
++{
++	const u8 *req = st->hdr + NB_HDR, *rd = req + SMB2_HDR;
++	struct off_file *f;
++
++	if (st->pdu_total < NB_HDR + SMB2_HDR + READ_REQ || st->pdu_total > PEEK_MAX + READ_PAD_MAX)
++		return NULL;
++	if (req[0] != 0xFE || req[1] != 'S' || req[2] != 'M' || req[3] != 'B' || le16(req + 4) != SMB2_HDR)
++		return NULL;
++	if (le16(req + 12) != SMB2_READ_CMD || le32(req + 20) != 0 ||
++	    (le32(req + 16) & (FLAG_REPLY | FLAG_ASYNC | FLAG_RELATED | FLAG_SIGNED)))
++		return NULL;
++	if (le16(rd) != READ_REQ || le32(rd + 36) != 0 /* Channel */ || le16(rd + 46) != 0 /* its info */ ||
++	    le32(rd + 4) == 0 ||
++	    le32(rd + 4) > READ_MAX)
++		return NULL;
++	f = file_of(s, rd + 16);
++	if (!f || differ(f->session_id, req + 40, 8) || differ(f->tree_id, req + 36, 4))
++		return NULL;
++	return f;
++}
++
++/* a CLOSE passing to the EE: the file is no longer answered here (the EE also says so, later) */
++static void note_close(int s, struct off_sock *st)
++{
++	const u8 *req = st->hdr + NB_HDR;
++	struct off_file *f;
++
++	if (st->hdr_have < NB_HDR + SMB2_HDR + 24 || req[0] != 0xFE || le16(req + 12) != SMB2_CLOSE_CMD)
++		return;
++	f = file_of(s, req + SMB2_HDR + 8);
++	if (f)
++		f->used = 0;
++}
++
++static int between_replies(struct off_sock *st)
++{
++	return st->out_left == 0 && st->out_nb_have == 0;
++}
++
++/* Take PDUs from lwIP until there are bytes for the EE, or no more for now. READs to answer are
++   answered on the way, unless the EE is in the middle of a reply: then the READ waits (st->deferred)
++   and nothing more is taken. Returns the bytes taken from lwIP. */
++static int advance(int s, struct off_sock *st)
++{
++	int taken = 0;
++
++	for (;;) {
++		int n;
++
++		if (st->stage_pos < st->stage_len || st->fwd_left > 0 || st->closed)
++			return taken;
++		if (st->skip_left > 0) {
++			u8 pad[READ_PAD_MAX];
++
++			n = recv(s, pad, MIN(st->skip_left, sizeof(pad)), MSG_DONTWAIT);
++			if (n <= 0) {
++				if (n == 0 || sock_failed(s)) {
++					st->closed = 1;
++					st->closed_ret = n;
++				}
++				return taken;
++			}
++			st->skip_left -= n;
++			taken += n;
++			continue;
++		}
++		if (st->deferred) {
++			struct off_file *f;
++
++			if (!between_replies(st))
++				return taken;
++			st->deferred = 0;
++			f = read_to_answer(s, st);	/* still registered? */
++			if (f) {
++				if (answer_read(s, st, f) < 0) {
++					f->used = 0;	/* not readable here: this READ and the next are the EE's */
++					goto pass_on;
++				}
++				st->skip_left = st->pdu_total - st->hdr_have;
++				st->hdr_have = 0;
++				st->hdr_need = 0;
++				continue;
++			}
++			goto pass_on;
++		}
++		n = recv(s, st->hdr + st->hdr_have, (st->hdr_need ? st->hdr_need : NB_HDR) - st->hdr_have,
++		         MSG_DONTWAIT);
++		if (n <= 0) {
++			/* nothing now, or the end: the end is the EE's to see, after what it has not taken */
++			if (n == 0 || sock_failed(s)) {
++				st->closed = 1;
++				st->closed_ret = n;
++			}
++			return taken;
++		}
++		st->hdr_have += n;
++		taken += n;
++		if (!st->hdr_need && st->hdr_have == NB_HDR) {
++			st->pdu_total = NB_HDR + ((u32)st->hdr[1] << 16 | (u32)st->hdr[2] << 8 | st->hdr[3]);
++			st->hdr_need = MIN(st->pdu_total, PEEK_MAX);
++		}
++		if (!st->hdr_need || st->hdr_have < st->hdr_need)
++			continue;
++		{
++			struct off_file *f = read_to_answer(s, st);
++
++			if (f) {
++				if (!between_replies(st)) {
++					st->deferred = 1;
++					return taken;
++				}
++				if (answer_read(s, st, f) < 0) {
++					f->used = 0;	/* not readable here: this READ and the next are the EE's */
++					goto pass_on;
++				}
++				st->skip_left = st->pdu_total - st->hdr_have;
++				st->hdr_have = 0;
++				st->hdr_need = 0;
++				continue;
++			}
++		}
++pass_on:
++		note_close(s, st);
++		memcpy(st->stage, st->hdr, st->hdr_have);
++		st->stage_len = st->hdr_have;
++		st->stage_pos = 0;
++		st->fwd_left = st->pdu_total - st->hdr_have;
++		st->hdr_have = 0;
++		st->hdr_need = 0;
++		st->passed++;
++	}
++}
++
++void offload_advance(int s)
++{
++	struct off_sock *st = sock_of(s);
++
++	if (st)
++		advance(s, st);
++}
++
++/* lwIP said s is readable: advance, and if not one byte came, the connection has failed (a reset one
++   stays readable once its error has been handed out) */
++void offload_advance_readable(int s)
++{
++	struct off_sock *st = sock_of(s);
++
++	if (!st)
++		return;
++	if (advance(s, st) == 0 && !st->closed && !st->deferred && st->stage_pos >= st->stage_len &&
++	    st->fwd_left == 0) {
++		st->closed = 1;
++		st->closed_ret = -1;
++	}
++}
++
++static int wait_readable(int s, int usec)
++{
++	struct timeval tv;
++	fd_set readset;
++
++	FD_ZERO(&readset);
++	FD_SET(s, &readset);
++	tv.tv_sec = 0;
++	tv.tv_usec = usec;
++	return select(s + 1, &readset, NULL, NULL, &tv) > 0;
++}
++
++int offload_recv(int s, unsigned char *out, int outlen)
++{
++	struct off_sock *st = sock_of(s);
++	int produced = 0, waits = 0;
++
++	if (!st)
++		return recv(s, out, outlen, 0);
++	while (produced < outlen) {
++		int n;
++
++		if (st->stage_pos < st->stage_len) {
++			n = MIN(st->stage_len - st->stage_pos, outlen - produced);
++			memcpy(out + produced, st->stage + st->stage_pos, n);
++			st->stage_pos += n;
++			produced += n;
++			continue;
++		}
++		if (st->fwd_left > 0) {
++			n = recv(s, out + produced, MIN(st->fwd_left, (u32)(outlen - produced)), MSG_DONTWAIT);
++			if (n > 0) {
++				produced += n;
++				st->fwd_left -= n;
++				continue;
++			}
++			if (n == 0) {
++				st->closed = 1;
++				st->closed_ret = 0;
++				st->fwd_left = 0;
++				break;
++			}
++			/* a reset connection stays readable and every recv() fails: the EE gets the failure */
++			if (sock_failed(s)) {
++				st->closed = 1;
++				st->closed_ret = -1;
++				st->fwd_left = 0;
++				break;
++			}
++			/* more of this PDU is on its way: collect it here, as ps2ips' own recv() does */
++			if (produced > 0 && ++waits <= 64 && wait_readable(s, BATCH_WAIT_US))
++				continue;
++			break;
++		}
++		advance(s, st);
++		if (st->stage_pos >= st->stage_len && st->fwd_left == 0)
++			break;
++	}
++	if (produced > 0)
++		return produced;
++	if (st->closed)
++		return st->closed_ret;
++	return OFFLOAD_EAGAIN;
++}
++
++void offload_sent(int s, const unsigned char *data, int len)
++{
++	struct off_sock *st = sock_of(s);
++
++	if (!st)
++		return;
++	while (len > 0) {
++		if (st->out_left > 0) {
++			u32 n = MIN(st->out_left, (u32)len);
++
++			st->out_left -= n;
++			data += n;
++			len -= n;
++			continue;
++		}
++		st->out_nb[st->out_nb_have++] = *data++;
++		len--;
++		if (st->out_nb_have == NB_HDR) {
++			st->out_left = (u32)st->out_nb[1] << 16 | (u32)st->out_nb[2] << 8 | st->out_nb[3];
++			st->out_nb_have = 0;
++		}
++	}
++	/* a READ waiting for the end of this reply */
++	if (st->deferred && between_replies(st))
++		advance(s, st);
++}
++
++/* PS2IPS_ID_OFFLOAD */
++void do_offload(void *rpcBuffer, int size)
++{
++	offload_pkt *pkt = (offload_pkt *)rpcBuffer;
++	struct off_sock *st;
++	struct off_file *f;
++	s32 result = -1;
++	int i;
++
++	(void)size;
++	switch (pkt->op) {
++	case OFFLOAD_OP_ENABLE:
++		if (pkt->socket >= 0 && pkt->socket < OFFLOAD_SOCKETS) {
++			offload_reset(pkt->socket);
++			socks[pkt->socket].enabled = 1;
++			ps2ip_bulk_hook(pkt->socket, 1);	/* the newest connection's frames are looked at */
++			result = 0;
++		}
++		break;
++	case OFFLOAD_OP_REGISTER: {
++		const offload_register_arg *a = (const offload_register_arg *)pkt->arg;
++
++		if (!sock_of(pkt->socket))
++			break;
++		f = file_of(pkt->socket, a->file_id);
++		for (i = 0; !f && i < OFFLOAD_FILES; i++)
++			if (!files[i].used)
++				f = &files[i];
++		if (!f)
++			break;
++		f->used = 1;
++		f->socket = pkt->socket;
++		memcpy(f->file_id, a->file_id, 16);
++		memcpy(f->session_id, a->session_id, 8);
++		memcpy(f->tree_id, a->tree_id, 4);
++		f->fd = a->fd;
++		result = 0;
++		break;
++	}
++	case OFFLOAD_OP_UNREGISTER:
++		f = file_of(pkt->socket, pkt->arg);
++		if (f)
++			f->used = 0;
++		result = 0;
++		break;
++	case OFFLOAD_OP_BULK:
++		ps2ip_bulk_stats((u32 *)pkt->arg);
++		result = 0;
++		break;
++	case OFFLOAD_OP_STATS:
++		st = sock_of(pkt->socket);
++		if (st) {
++			offload_stats *o = (offload_stats *)pkt->arg;
++
++			o->reads = st->reads;
++			o->read_kb = st->read_kb;
++			o->passed = st->passed;
++			o->errors = st->errors;
++			result = 0;
++		}
++		break;
++	}
++	pkt->op = result;
++}
+diff -ruN a/iop/tcpip/tcpips/src/offload.h b/iop/tcpip/tcpips/src/offload.h
+--- a/iop/tcpip/tcpips/src/offload.h
++++ b/iop/tcpip/tcpips/src/offload.h
+@@ -0,0 +1,26 @@
++/* ps2-smbd's SMB2 offload in ps2ips.irx (not in ps2sdk): see offload.c. */
++#ifndef PS2IPS_OFFLOAD_H
++#define PS2IPS_OFFLOAD_H
++
++/* offload_recv(): nothing for the EE now (its recv() makes it EAGAIN; any other -1 is a failure there) */
++#define OFFLOAD_EAGAIN (-11)
++
++int offload_enabled(int s);
++/* take what lwIP has on s: answer READs, stage bytes for the EE */
++void offload_advance(int s);
++/* the same when lwIP says s is readable: nothing at all to take then means the connection failed */
++void offload_advance_readable(int s);
++/* lwIP's readability of s means bytes for the EE (not the start of a PDU still to decide on) */
++int offload_lwip_is_ee(int s);
++/* recv() for an enabled socket: what is not consumed here, for the EE */
++int offload_recv(int s, unsigned char *out, int outlen);
++/* there are bytes for the EE that lwIP no longer has (select() must report the socket readable) */
++int offload_has_pending(int s);
++/* the offload found the connection failed (its SO_ERROR, which lwIP hands out once, is kept for getsockopt()) */
++int offload_failed(int s);
++/* the EE sent len bytes of its SMB2 stream on s */
++void offload_sent(int s, const unsigned char *data, int len);
++void offload_reset(int s);
++void do_offload(void *rpcBuffer, int size);
++
++#endif
+diff -ruN a/iop/tcpip/tcpips/src/ps2ips.c b/iop/tcpip/tcpips/src/ps2ips.c
+--- a/iop/tcpip/tcpips/src/ps2ips.c
++++ b/iop/tcpip/tcpips/src/ps2ips.c
+@@ -33,6 +33,7 @@
+ #include <intrman.h>
+ #include <ps2ip.h>
+ #include <ps2ip_rpc.h>
++#include "offload.h"
+ 
+ #define MODNAME	"TCP/IP_Stack_RPC"
+ IRX_ID(MODNAME, 1, 1);
+@@ -99,6 +100,7 @@
+ 
+ 	(void)size;
+ 
++	offload_reset(ptr[0]);
+ 	ret = disconnect(ptr[0]);
+ 
+ 	ptr[0] = ret;
+@@ -159,6 +161,11 @@
+ 	recvlen = MIN(BUFF_SIZE, recv_pkt->length);
+ 
+ 	// Do actual TCP recv
++	if (offload_enabled(recv_pkt->socket)) {
++		/* the SMB2 stream is read and split here: the EE gets what is not answered here */
++		rlen = offload_recv(recv_pkt->socket, (unsigned char *)lwip_buffer + s_offset, recvlen);
++		goto received;
++	}
+ 	rlen = recv(recv_pkt->socket, lwip_buffer + s_offset, recvlen, recv_pkt->flags);
+ 
+ 	/* Collect more here before answering, while it arrives: the EE asked for recvlen and a reader asks
+@@ -181,6 +188,7 @@
+ 		rlen += more;
+ 	}
+ 
++received:
+ 	if(rlen <= 0) goto recv_end;
+ 	if(rlen <= 64) srest = rlen;
+ 
+@@ -370,6 +378,8 @@
+ 
+ 	// So actual TCP send
+ 	slen = send(pkt->socket, lwip_buffer + s_offset, sendlen, pkt->flags);
++	if (slen > 0)
++		offload_sent(pkt->socket, (unsigned char *)lwip_buffer + s_offset, slen);
+ 
+ 	ptr[0] = slen;
+ }
+@@ -433,11 +443,14 @@
+ 	ps2ip_setconfig((t_ip_info *)rpcBuffer);
+ }
+ 
++#define FD_BIT(set, i)	((set).fd_bits[(i) >> 3] & (1 << ((i) & 7)))
++
+ static void do_select( void * rpcBuffer, int size )
+ {
+ 	select_pkt *pkt = (select_pkt*)_rpc_buffer;
++	ps2ip_rpc_fd_set rset, wset, eset;
+ 	struct timeval tv;
+-	int result;
++	int result, i, nbits;
+ 
+ 	(void)rpcBuffer;
+ 	(void)size;
+@@ -449,14 +462,74 @@
+ 		tv.tv_usec = pkt->timeout_usec;
+ 	}
+ 
+-	/* ps2ip_rpc_fd_set is { unsigned char fd_bits[(MEMP_NUM_NETCONN+7)/8] },
+-	 * which is byte-identical to lwIP's struct fd_set. The cast is safe and
+-	 * keeps lwip_select free to mutate the bits in place. */
+-	result = select(	pkt->maxfdp1,
+-				pkt->readset_p   != NULL ? (struct fd_set *)&pkt->readset   : NULL,
+-				pkt->writeset_p  != NULL ? (struct fd_set *)&pkt->writeset  : NULL,
+-				pkt->exceptset_p != NULL ? (struct fd_set *)&pkt->exceptset : NULL,
+-				pkt->timeout_p   != NULL ? &tv : NULL );
++	/* ps2-smbd's SMB2 offload: for its sockets, lwIP's "readable" may only be READs that are answered
++	   here, and the offload may hold bytes for the EE that lwIP no longer has. So those sockets are
++	   advanced first (READs answered, bytes for the EE staged), and reported readable only when there
++	   are bytes for the EE. A select that found only READs ends early, as if its time was up (with no
++	   time limit, it waits again). */
++	nbits = pkt->maxfdp1;
++	if (nbits > (int)(sizeof(rset.fd_bits) * 8))
++		nbits = (int)(sizeof(rset.fd_bits) * 8);
++	rset = pkt->readset;
++	wset = pkt->writeset;
++	eset = pkt->exceptset;
++	for (;;)
++	{
++		struct timeval now = { 0, 0 };
++		int held = 0;
++
++		if (pkt->readset_p != NULL)
++			for (i = 0; i < nbits; i++)
++				if (FD_BIT(rset, i) && offload_enabled(i))
++				{
++					offload_advance(i);
++					if (offload_has_pending(i))
++						held++;
++				}
++		pkt->readset = rset;
++		pkt->writeset = wset;
++		pkt->exceptset = eset;
++
++		/* ps2ip_rpc_fd_set is { unsigned char fd_bits[(MEMP_NUM_NETCONN+7)/8] },
++		 * which is byte-identical to lwIP's struct fd_set. The cast is safe and
++		 * keeps lwip_select free to mutate the bits in place. */
++		result = select(	pkt->maxfdp1,
++					pkt->readset_p   != NULL ? (struct fd_set *)&pkt->readset   : NULL,
++					pkt->writeset_p  != NULL ? (struct fd_set *)&pkt->writeset  : NULL,
++					pkt->exceptset_p != NULL ? (struct fd_set *)&pkt->exceptset : NULL,
++					held ? &now : (pkt->timeout_p != NULL ? &tv : NULL) );
++		if (result < 0)
++		{
++			if (!held)
++				break;
++			memset(&pkt->readset, 0, sizeof(pkt->readset));
++			memset(&pkt->writeset, 0, sizeof(pkt->writeset));
++			memset(&pkt->exceptset, 0, sizeof(pkt->exceptset));
++			result = 0;
++		}
++		if (pkt->readset_p != NULL)
++			for (i = 0; i < nbits; i++)
++				if (FD_BIT(rset, i) && offload_enabled(i))
++				{
++					int was = FD_BIT(pkt->readset, i) != 0, ready;
++
++					if (was && !offload_lwip_is_ee(i))
++						offload_advance_readable(i);
++					ready = offload_has_pending(i) || (was && offload_lwip_is_ee(i));
++					if (was && !ready)
++					{
++						pkt->readset.fd_bits[i >> 3] &= (u8)~(1 << (i & 7));
++						result--;
++					}
++					else if (!was && ready)
++					{
++						pkt->readset.fd_bits[i >> 3] |= (u8)(1 << (i & 7));
++						result++;
++					}
++				}
++		if (result != 0 || held || pkt->timeout_p != NULL)
++			break;
++	}
+ 
+ 	if (pkt->timeout_p != NULL)
+ 	{
+@@ -522,6 +595,10 @@
+ 	optlen	= sizeof(optval);
+ 
+ 	ret = getsockopt(s, level, optname, optval, &optlen);
++	/* ps2-smbd's offload took lwIP's error of a failed connection (lwIP hands it out once): it is still one */
++	if (ret == 0 && level == SOL_SOCKET && optname == SO_ERROR && optlen >= (int)sizeof(int) &&
++	    *(int *)(void *)optval == 0 && offload_failed(s))
++		*(int *)(void *)optval = 104;	/* ECONNRESET (lwIP and newlib alike) */
+ 
+ 	((getsockopt_res_pkt*)rpcBuffer)->result = ret;
+ 	((getsockopt_res_pkt*)rpcBuffer)->optlen = optlen;
+@@ -656,6 +733,9 @@
+ 		do_dns_getserver(rpcBuffer, size);
+ 		break;
+ #endif
++	case PS2IPS_ID_OFFLOAD:
++		do_offload(rpcBuffer, size);
++		break;
+ 	default:
+ 		printf("PS2IPS: Unknown Function called!\n");
+ 
+@@ -689,7 +769,13 @@
+ 	t.option = 0;
+ 	t.thread = &threadRpcFunction;
+ 	t.stacksize = 0x800;
+-	t.priority = 0x1e;
++#ifndef PS2IPS_THREAD_PRIO
++/* ps2-smbd: below the SMAP driver's thread (0x28), which sends the queued frames and takes in the ACKs. Above
++   it, ps2ips filled lwIP's send buffer while nothing went out, then waited while SMAP sent: the CPU and the
++   wire took turns (ps2sdk's: 0x1e). */
++#define PS2IPS_THREAD_PRIO 0x30
++#endif
++	t.priority = PS2IPS_THREAD_PRIO;
+ 
+ 	threadId = CreateThread( &t );
+ 	if ( threadId < 0 )

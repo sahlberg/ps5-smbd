@@ -36,6 +36,17 @@ void ps2_log_udp(const char *line); /* the PS2's log to SMBD_PS2_LOGHOST, UDP po
 #ifdef SMBD_PS2_EXEC
 void ps2_exec(const char *path); /* runs the ELF at path instead of this one; returns only if it cannot */
 #endif
+#ifdef _EE
+/* the log kept in memory: len bytes from offset, oldest first (src/main.c); a file named smbd-memlog* */
+void smbd_memlog_read(unsigned char *buf, size_t len, unsigned long long offset);
+#endif
+#ifdef SMBD_PS2_OFFLOAD
+void ps2_offload_connection(int fd); /* the IOP reads this client's SMB2 stream (src/ps2.c) */
+/* READs of an open file answered by the IOP: the connection's socket, the FileId, the session and tree, the
+   file's descriptor (-1: zeros, an smbd-null file). 0, or -1 when the IOP does not take it. */
+int ps2_offload_register(int sock, const uint8_t file_id[16], uint64_t session_id, uint32_t tree_id, int fd);
+void ps2_offload_unregister(int sock, const uint8_t file_id[16]); /* before the file is closed */
+#endif
 int share_available(int index);
 /* 1 and the device a share's folder is on, or 0 when the share is not there now (a device may be 0) */
 int share_device(int index, unsigned long long *device);

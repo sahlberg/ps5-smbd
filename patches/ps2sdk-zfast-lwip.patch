@@ -1,0 +1,245 @@
+ps2-smbd's ps2ip-nm.irx (built with PS2IP_NM_FASTPATH, tools/build-ps2ip.sh):
+- RAM pbufs with the buffer's start 4-byte aligned instead of the payload's, so that a frame's start is
+  aligned once its headers are in front: the SMAP driver DMAs a frame to its Tx FIFO only from an aligned start,
+  and lwIP's TCP frames started at 2 mod 4 (copied a byte at a time, about 140 us a frame; by DMA about 67 us).
+  The TCP header is then at 2 mod 4: TCP options are stored with unaligned-safe stores (tcp_out.c; the IOP
+  traps a misaligned sw, PCSX2 does not). lwIP's other header accesses are through packed structs.
+- lwIP's checksum and its copy with checksum 32 bits at a time, in one pass (sys_arch.c): it copied with
+  memcpy, byte by byte for a misaligned address (about 5 MB/s on the IOP), then summed 16 bits at a time
+  (about 7.5 MB/s).
+
+diff -ruN a/common/external_deps/lwip/src/core/pbuf.c b/common/external_deps/lwip/src/core/pbuf.c
+--- a/common/external_deps/lwip/src/core/pbuf.c
++++ b/common/external_deps/lwip/src/core/pbuf.c
+@@ -287,10 +287,16 @@
+       if (p == NULL) {
+         return NULL;
+       }
++#if defined(LWIP_PBUF_RAM_FRAME_ALIGNED) && LWIP_PBUF_RAM_FRAME_ALIGNED
++      /* ps2-smbd: the buffer's start aligned, the frame's once the headers are in front (lwipopts.h) */
++      pbuf_init_alloced_pbuf(p, (u8_t *)LWIP_MEM_ALIGN((void *)((u8_t *)p + SIZEOF_STRUCT_PBUF)) + offset,
++                             length, length, type, 0);
++#else
+       pbuf_init_alloced_pbuf(p, LWIP_MEM_ALIGN((void *)((u8_t *)p + SIZEOF_STRUCT_PBUF + offset)),
+                              length, length, type, 0);
+       LWIP_ASSERT("pbuf_alloc: pbuf->payload properly aligned",
+                   ((mem_ptr_t)p->payload % MEM_ALIGNMENT) == 0);
++#endif
+       break;
+     }
+     default:
+diff -ruN a/common/external_deps/lwip/src/core/tcp_out.c b/common/external_deps/lwip/src/core/tcp_out.c
+--- a/common/external_deps/lwip/src/core/tcp_out.c
++++ b/common/external_deps/lwip/src/core/tcp_out.c
+@@ -64,6 +64,15 @@
+ 
+ #if LWIP_TCP /* don't build if not configured for use in lwipopts.h */
+ 
++/* ps2-smbd: TCP options are written as 32-bit words after the TCP header, which is at 2 mod 4 when the frame's
++   start is aligned (LWIP_PBUF_RAM_FRAME_ALIGNED, lwipopts.h): stores of any alignment there (the IOP traps a
++   misaligned sw) */
++#if defined(LWIP_PBUF_RAM_FRAME_ALIGNED) && LWIP_PBUF_RAM_FRAME_ALIGNED
++typedef u32_t tcp_opt_word __attribute__((aligned(1)));
++#else
++typedef u32_t tcp_opt_word;
++#endif
++
+ #include "lwip/priv/tcp_priv.h"
+ #include "lwip/def.h"
+ #include "lwip/mem.h"
+@@ -1140,7 +1149,7 @@
+  * @param opts option pointer where to store the timestamp option
+  */
+ static void
+-tcp_build_timestamp_option(const struct tcp_pcb *pcb, u32_t *opts)
++tcp_build_timestamp_option(const struct tcp_pcb *pcb, tcp_opt_word *opts)
+ {
+   LWIP_ASSERT("tcp_build_timestamp_option: invalid pcb", pcb != NULL);
+ 
+@@ -1194,7 +1203,7 @@
+  * @param num_sacks the number of SACKs to store
+  */
+ static void
+-tcp_build_sack_option(const struct tcp_pcb *pcb, u32_t *opts, u8_t num_sacks)
++tcp_build_sack_option(const struct tcp_pcb *pcb, tcp_opt_word *opts, u8_t num_sacks)
+ {
+   u8_t i;
+ 
+@@ -1220,7 +1229,7 @@
+  * @param opts option pointer where to store the window scale option
+  */
+ static void
+-tcp_build_wnd_scale_option(u32_t *opts)
++tcp_build_wnd_scale_option(tcp_opt_word *opts)
+ {
+   LWIP_ASSERT("tcp_build_wnd_scale_option: invalid opts", opts != NULL);
+ 
+@@ -1460,7 +1469,7 @@
+ {
+   err_t err;
+   u16_t len;
+-  u32_t *opts;
++  tcp_opt_word *opts;
+ #if TCP_CHECKSUM_ON_COPY
+   int seg_chksum_was_swapped = 0;
+ #endif
+@@ -1497,7 +1506,7 @@
+   /* Add any requested options.  NB MSS option is only set on SYN
+      packets, so ignore it here */
+   /* cast through void* to get rid of alignment warnings */
+-  opts = (u32_t *)(void *)(seg->tcphdr + 1);
++  opts = (tcp_opt_word *)(void *)(seg->tcphdr + 1);
+   if (seg->flags & TF_SEG_OPTS_MSS) {
+     u16_t mss;
+ #if TCP_CALCULATE_EFF_SEND_MSS
+@@ -1876,13 +1885,13 @@
+ tcp_output_fill_options(const struct tcp_pcb *pcb, struct pbuf *p, u8_t optflags, u8_t num_sacks)
+ {
+   struct tcp_hdr *tcphdr;
+-  u32_t *opts;
++  tcp_opt_word *opts;
+   u16_t sacks_len = 0;
+ 
+   LWIP_ASSERT("tcp_output_fill_options: invalid pbuf", p != NULL);
+ 
+   tcphdr = (struct tcp_hdr *)p->payload;
+-  opts = (u32_t *)(void *)(tcphdr + 1);
++  opts = (tcp_opt_word *)(void *)(tcphdr + 1);
+ 
+   /* NB. MSS and window scale options are only sent on SYNs, so ignore them here */
+ 
+diff -ruN a/iop/tcpip/tcpip-base/include/lwipopts.h b/iop/tcpip/tcpip-base/include/lwipopts.h
+--- a/iop/tcpip/tcpip-base/include/lwipopts.h
++++ b/iop/tcpip/tcpip-base/include/lwipopts.h
+@@ -273,4 +273,19 @@
+  */
+ #define LWIP_NETIF_TX_SINGLE_PBUF             1
+ 
++#ifdef PS2IP_NM_FASTPATH
++/* ps2-smbd's ps2ip-nm.irx (tools/build-ps2ip.sh): frames that SMAP can DMA as they are, and the data's copy and
++   checksum in one pass (sys_arch.c).
++   - The SMAP driver DMAs a frame to its Tx FIFO only from a 4-byte aligned start, and lwIP aligned a RAM pbuf's
++     payload instead: a TCP segment's data, 54 bytes of headers after the frame's start at 2 mod 4. RAM pbufs
++     now have the buffer's start aligned (pbuf.c), the frame's start once the headers are in front.
++   - lwIP copied a segment's data with memcpy (byte by byte for a misaligned address, about 5 MB/s on the IOP)
++     and then summed it 16 bits at a time (about 7.5 MB/s). */
++#define LWIP_PBUF_RAM_FRAME_ALIGNED 1
++unsigned short ps2ip_chksum(const void *data, int len);
++unsigned short ps2ip_chksum_copy(void *dst, const void *src, unsigned short len);
++#define LWIP_CHKSUM ps2ip_chksum
++#define LWIP_CHKSUM_COPY(dst, src, len) ps2ip_chksum_copy(dst, src, len)
++#endif
++
+ #endif /* __LWIPOPTS_H__ */
+diff -ruN a/iop/tcpip/tcpip-base/sys_arch.c b/iop/tcpip/tcpip-base/sys_arch.c
+--- a/iop/tcpip/tcpip-base/sys_arch.c
++++ b/iop/tcpip/tcpip-base/sys_arch.c
+@@ -415,3 +415,108 @@
+ 
+ 	return(seconds*1000 + usecs / 1000);
+ }
++
++#ifdef PS2IP_NM_FASTPATH
++/* ps2-smbd: lwIP's checksum (LWIP_CHKSUM) and its copy with checksum (LWIP_CHKSUM_COPY), 32 bits at a time
++   (lwipopts.h). The result is lwip_standard_chksum()'s: the one's complement sum of the data's bytes as 16-bit
++   words, data byte i the low byte of its word when i is even (the IOP is little endian). The words are summed in
++   32 bits with the carries counted; words that start at an odd offset in the data pair the bytes the other way
++   round, which swapping the folded sum puts right. */
++typedef struct
++{
++	u32_t v;
++} __attribute__((packed)) ps2ip_unaligned_u32;
++
++static inline u32_t ps2ip_fold(u32_t a)
++{
++	a = (a >> 16) + (a & 0xffff);
++	return (a >> 16) + (a & 0xffff);
++}
++
++static inline u32_t ps2ip_byte(u8_t b, int index)
++{
++	return (index & 1) ? (u32_t)b << 8 : b;
++}
++
++#define PS2IP_SUM_WORDS(LOAD, STORE)                                                                     \
++	for (; words >= 4; words -= 4, i += 4) {                                                         \
++		u32_t w0 = LOAD(i), w1 = LOAD(i + 1), w2 = LOAD(i + 2), w3 = LOAD(i + 3);                \
++		STORE(i, w0); STORE(i + 1, w1); STORE(i + 2, w2); STORE(i + 3, w3);                      \
++		body += w0; carry += body < w0;                                                          \
++		body += w1; carry += body < w1;                                                          \
++		body += w2; carry += body < w2;                                                          \
++		body += w3; carry += body < w3;                                                          \
++	}                                                                                                \
++	for (; words > 0; words--, i++) {                                                                \
++		u32_t w = LOAD(i);                                                                       \
++		STORE(i, w);                                                                             \
++		body += w; carry += body < w;                                                            \
++	}
++
++#define PS2IP_LOAD_ALIGNED(i)   (ws[i])
++#define PS2IP_LOAD_UNALIGNED(i) (us[i].v)
++#define PS2IP_STORE(i, w)       (dw[i] = (w))
++#define PS2IP_NO_STORE(i, w)    ((void)(w))
++
++/* the sum of the words, from data offset k on, as 16 bits in data order */
++static inline u32_t ps2ip_body16(u32_t body, u32_t carry, int k)
++{
++	u32_t b = ps2ip_fold(ps2ip_fold(body) + carry);
++
++	return (k & 1) ? ((b & 0xff) << 8) | (b >> 8) : b;
++}
++
++unsigned short ps2ip_chksum_copy(void *dst, const void *src, unsigned short len)
++{
++	u8_t *d = (u8_t *)dst;
++	const u8_t *s = (const u8_t *)src;
++	u32_t head = 0, body = 0, carry = 0, tail = 0;
++	int k = 0, n = len, words, i = 0;
++
++	/* bytes until the destination is aligned: the stores are 32-bit, the loads as the source allows */
++	while (n > 0 && ((mem_ptr_t)(d + k) & 3) != 0) {
++		d[k] = s[k];
++		head += ps2ip_byte(s[k], k);
++		k++;
++		n--;
++	}
++	words = n >> 2;
++	{
++		u32_t *dw = (u32_t *)(d + k);
++
++		if (((mem_ptr_t)(s + k) & 3) == 0) {
++			const u32_t *ws = (const u32_t *)(s + k);
++			PS2IP_SUM_WORDS(PS2IP_LOAD_ALIGNED, PS2IP_STORE)
++		} else {
++			const ps2ip_unaligned_u32 *us = (const ps2ip_unaligned_u32 *)(s + k);
++			PS2IP_SUM_WORDS(PS2IP_LOAD_UNALIGNED, PS2IP_STORE)
++		}
++	}
++	for (i = k + (n & ~3); i < len; i++) {
++		d[i] = s[i];
++		tail += ps2ip_byte(s[i], i);
++	}
++	return (unsigned short)ps2ip_fold(head + ps2ip_body16(body, carry, k) + tail);
++}
++
++unsigned short ps2ip_chksum(const void *data, int len)
++{
++	const u8_t *s = (const u8_t *)data;
++	u32_t head = 0, body = 0, carry = 0, tail = 0;
++	int k = 0, n = len, words, i = 0;
++
++	while (n > 0 && ((mem_ptr_t)(s + k) & 3) != 0) {
++		head += ps2ip_byte(s[k], k);
++		k++;
++		n--;
++	}
++	words = n >> 2;
++	{
++		const u32_t *ws = (const u32_t *)(s + k);
++		PS2IP_SUM_WORDS(PS2IP_LOAD_ALIGNED, PS2IP_NO_STORE)
++	}
++	for (i = k + (n & ~3); i < len; i++)
++		tail += ps2ip_byte(s[i], i);
++	return (unsigned short)ps2ip_fold(head + ps2ip_body16(body, carry, k) + tail);
++}
++#endif

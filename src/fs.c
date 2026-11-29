@@ -57,7 +57,12 @@ struct handle {
 	void *pipe; /* a named pipe on IPC$ (rpc.c) instead of a file */
 	int delete_on_close;
 	int null_read; /* a test file (smbd-null*): reads are zeros, writes are dropped, the device is not used */
+	int memlog_read; /* on the PS2, a file named smbd-memlog*: reads give the log in memory (src/main.c) */
 	int exec_on_read; /* make ps2 PS2_EXEC=1: a file named smbd-exec*, run when it is read (see read_file) */
+#ifdef SMBD_PS2_OFFLOAD
+	int offload_sock; /* the IOP answers this file's READs on this socket (-1: it does not) */
+	smb2_file_id offload_fid;
+#endif
 	char path[PATH_MAX];
 	/* directory listing state */
 	DIR *dir;
@@ -120,6 +125,10 @@ static struct conn *conn_of(struct smb2_context *smb2)
 
 static void handle_free(struct handle *h)
 {
+#ifdef SMBD_PS2_OFFLOAD
+	if (h->used && h->offload_sock >= 0)
+		ps2_offload_unregister(h->offload_sock, h->offload_fid); /* while its descriptor is still this file */
+#endif
 	if (h->pipe)
 		rpc_pipe_close(h->pipe);
 	if (h->fd >= 0)
@@ -128,6 +137,9 @@ static void handle_free(struct handle *h)
 		closedir(h->dir);
 	memset(h, 0, sizeof(*h));
 	h->fd = -1;
+#ifdef SMBD_PS2_OFFLOAD
+	h->offload_sock = -1;
+#endif
 }
 
 static int destruction(struct smb2_server *srvr, struct smb2_context *smb2)
@@ -513,6 +525,9 @@ static int open_pipe(struct conn *c, struct smb2_context *smb2, struct smb2_crea
 	h = &c->handles[index];
 	memset(h, 0, sizeof(*h));
 	h->fd = -1;
+#ifdef SMBD_PS2_OFFLOAD
+	h->offload_sock = -1;
+#endif
 	h->pipe = rpc_pipe_open();
 	if (!h->pipe)
 		return reply(smb2, SMB2_CREATE, SMB2_STATUS_INSUFFICIENT_RESOURCES);
@@ -604,6 +619,9 @@ static int open_file(struct smb2_server *srvr, struct smb2_context *smb2, struct
 	h = &c->handles[index];
 	memset(h, 0, sizeof(*h));
 	h->fd = -1;
+#ifdef SMBD_PS2_OFFLOAD
+	h->offload_sock = -1;
+#endif
 	if ((exists && S_ISDIR(st.st_mode)) || (!exists && want_dir)) {
 		if (!exists) {
 			if (mkdir(path, FILE_MODE) < 0)
@@ -656,6 +674,7 @@ static int open_file(struct smb2_server *srvr, struct smb2_context *smb2, struct
 		const char *base = strrchr(path, '/');
 
 		h->null_read = !strncasecmp(base ? base + 1 : path, "smbd-null", 9);
+		h->memlog_read = !strncasecmp(base ? base + 1 : path, "smbd-memlog", 11);
 #ifdef SMBD_PS2_EXEC
 		h->exec_on_read = !strncasecmp(base ? base + 1 : path, "smbd-exec", 9);
 #endif
@@ -668,6 +687,20 @@ static int open_file(struct smb2_server *srvr, struct smb2_context *smb2, struct
 	make_fid(rep->file_id, index, h->generation);
 	memcpy(c->last_created, rep->file_id, SMB2_FD_SIZE);
 	c->have_last_created = 1;
+#ifdef SMBD_PS2_OFFLOAD
+	/* READs of a file are answered by the IOP, from the drive, without us (src/ps2.c) */
+	h->offload_sock = -1;
+	if (h->fd >= 0 && !h->exec_on_read && !h->memlog_read) {
+		uint64_t session_id = 0;
+
+		smb2_get_session_id(smb2, &session_id);
+		if (ps2_offload_register((int)smb2_get_fd(smb2), rep->file_id, session_id,
+		                         smb2_get_last_request_tree_id(smb2), h->null_read ? -1 : h->fd) == 0) {
+			h->offload_sock = (int)smb2_get_fd(smb2);
+			memcpy(h->offload_fid, rep->file_id, SMB2_FD_SIZE);
+		}
+	}
+#endif
 	if (smbd_trace)
 		smbd_log("open %s (disposition %u, options %08x, access %08x): handle %d", path, disp, req->create_options,
 		         req->desired_access, index);
@@ -777,6 +810,19 @@ static int read_file(struct smb2_server *srvr, struct smb2_context *smb2, struct
 		h->fd = -1;
 		ps2_exec(h->path);
 		return reply(smb2, SMB2_READ, SMB2_STATUS_INVALID_DEVICE_REQUEST);
+	}
+#endif
+#ifdef _EE
+	if (h->memlog_read) {
+		/* the log in memory, oldest first; the file's own size says how much a client reads (64 KiB) */
+		buf = malloc(req->length);
+		if (!buf)
+			return reply(smb2, SMB2_READ, SMB2_STATUS_INSUFFICIENT_RESOURCES);
+		smbd_memlog_read(buf, req->length, req->offset);
+		memset(rep, 0, sizeof(*rep));
+		rep->data = buf;
+		rep->data_length = req->length;
+		return 0;
 	}
 #endif
 	if (h->null_read) {

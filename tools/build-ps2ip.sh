@@ -26,9 +26,11 @@ out="$root/.deps/ps2/lib/libps2ip.a"
 out_ips="$root/.deps/ps2/lib/libps2ips.a"
 out_irx="$root/.deps/ps2/irx/ps2ips.irx"
 out_nm="$root/.deps/ps2/irx/ps2ip-nm.irx"
+out_smap="$root/.deps/ps2/irx/smap.irx"
+out_netman="$root/.deps/ps2/irx/netman.irx"
 
 [[ -n "${PS2SDK:-}" && -d "$PS2SDK/ee" ]] || { echo "no PS2SDK (use the ps2dev/ps2dev image)" >&2; exit 1; }
-[[ -f "$out" && -f "$out_ips" && -f "$out_irx" && -f "$out_nm" ]] && exit 0
+[[ -f "$out" && -f "$out_ips" && -f "$out_irx" && -f "$out_nm" && -f "$out_smap" && -f "$out_netman" ]] && exit 0
 
 fetch() { # file url sha256
   if [[ ! -f "$src/$1" ]]; then
@@ -89,10 +91,23 @@ mkdir -p "$(dirname "$out_irx")"
 cp "$irx" "$out_irx"
 echo "ps2ips.irx ${PS2SDK_COMMIT:0:8} (BUFF_SIZE $PS2IPS_BUFF_SIZE) in $out_irx"
 # and lwIP on the IOP itself, ps2ip-nm.irx, with a larger TCP send buffer (patches/ps2sdk-ps2ip-nm-buffers.patch;
-# lwIP queues up to 4 segments per TCP_MSS of it, MEMP_NUM_TCP_SEG has to hold them)
-IOP_CFLAGS="-DTCP_SND_BUF=$((1460 * PS2IP_NM_SND_SEGS)) -DMEMP_NUM_TCP_SEG=$((4 * PS2IP_NM_SND_SEGS)) -DTCP_WND=$PS2IP_NM_TCP_WND -DPBUF_POOL_SIZE=$PS2IP_NM_POOL" \
+# lwIP queues up to 4 segments per TCP_MSS of it, MEMP_NUM_TCP_SEG has to hold them). LWIP_SO_SNDTIMEO: ps2-smbd's
+# offload in ps2ips.irx sends its replies blocking, woken by each ACK, with a send timeout for a client that stops.
+# PS2IP_NM_FASTPATH: frames SMAP can DMA as they are, copy and checksum in one pass (patches/ps2sdk-zfast-lwip.patch)
+IOP_CFLAGS="-DTCP_SND_BUF=$((1460 * PS2IP_NM_SND_SEGS)) -DMEMP_NUM_TCP_SEG=$((4 * PS2IP_NM_SND_SEGS)) -DTCP_WND=$PS2IP_NM_TCP_WND -DPBUF_POOL_SIZE=$PS2IP_NM_POOL -DLWIP_SO_SNDTIMEO=1 -DPS2IP_NM_FASTPATH" \
   make -C "$sdk/iop/tcpip/tcpip-netman" PS2SDKSRC="$sdk" >/dev/null
 nm_irx="$(find "$sdk/iop/tcpip/tcpip-netman" -name ps2ip-nm.irx | head -1)"
 [[ -n "$nm_irx" ]] || { echo "ps2ip-nm.irx not built" >&2; exit 1; }
 cp "$nm_irx" "$out_nm"
 echo "ps2ip-nm.irx ${PS2SDK_COMMIT:0:8} (TCP_SND_BUF $PS2IP_NM_SND_SEGS segments, TCP_WND $PS2IP_NM_TCP_WND, $PS2IP_NM_POOL pbufs) in $out_nm"
+
+# and the SMAP driver with netman, from the same sources and with their changes (patches/ps2sdk-smap-*.patch):
+# what ps2ip-nm.irx sends through, in the builds with lwIP on the IOP
+make -C "$sdk/iop/network/netman" PS2SDKSRC="$sdk" >/dev/null
+make -C "$sdk/iop/network/smap" PS2SDKSRC="$sdk" >/dev/null
+smap_irx="$(find "$sdk/iop/network/smap" -name smap.irx | head -1)"
+netman_irx="$(find "$sdk/iop/network/netman" -name netman.irx | head -1)"
+[[ -n "$smap_irx" && -n "$netman_irx" ]] || { echo "smap.irx or netman.irx not built" >&2; exit 1; }
+cp "$smap_irx" "$out_smap"
+cp "$netman_irx" "$out_netman"
+echo "smap.irx and netman.irx ${PS2SDK_COMMIT:0:8} in $(dirname "$out_smap")"

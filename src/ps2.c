@@ -1055,6 +1055,78 @@ unsigned long ps2_heap_largest_kb(void)
 	return (unsigned long)(lo >> 10);
 }
 
+#ifdef SMBD_PS2_OFFLOAD
+/* make ps2 PS2_IOPSTACK=1 PS2_OFFLOAD=1: SMB2 READs answered on the IOP, without the EE. Our ps2ips.irx reads
+   each client's SMB2 stream itself (patches/ps2sdk-ps2ips-zzoffload.patch), answers the plain unsigned READs of
+   the files registered here and passes on the rest. The calls are ours, not in ps2sdk's headers. */
+#define OFFLOAD_OP_ENABLE 1
+#define OFFLOAD_OP_REGISTER 2
+#define OFFLOAD_OP_UNREGISTER 3
+#define OFFLOAD_OP_STATS 4
+#define OFFLOAD_OP_BULK 5
+int ps2ip_offload(int op, int iop_socket, void *arg, int arglen);
+
+void ps2_offload_connection(int fd)
+{
+	int s = ps2sdk_get_iop_fd(fd);
+	uint32_t f[12] = { 0xFA11 };
+
+	if (s < 0 || ps2ip_offload(OFFLOAD_OP_ENABLE, s, NULL, 0) < 0) {
+		smbd_log("offload: not for socket %d", fd);
+		return;
+	}
+	/* a bulk send that failed since the last connection (ps2ip-nm keeps its record) */
+	if (ps2ip_offload(OFFLOAD_OP_BULK, s, f, sizeof(f)) == 0 && f[0] != 0)
+		smbd_log("offload: a bulk send failed (%lu): start %08lx acknowledged %08lx next %08lx sent %08lx end "
+		         "%08lx, window %lu, %lu duplicate ACKs, %lu frames built, %ld us without progress; sent again "
+		         "%lu times, %lu timeouts",
+		         (unsigned long)f[0], (unsigned long)f[1], (unsigned long)f[2], (unsigned long)f[3],
+		         (unsigned long)f[4], (unsigned long)f[5], (unsigned long)f[6], (unsigned long)(f[7] >> 16),
+		         (unsigned long)(f[7] & 0xffff), (long)(int32_t)f[9], (unsigned long)(f[10] >> 16),
+		         (unsigned long)(f[10] & 0xffff));
+}
+
+int ps2_offload_register(int sock, const uint8_t file_id[16], uint64_t session_id, uint32_t tree_id, int fd)
+{
+	struct { /* ps2ips' offload_register_arg; the EE is little endian, as SMB2 is */
+		uint8_t file_id[16];
+		uint64_t session_id;
+		uint32_t tree_id;
+		int32_t fd;
+	} __attribute__((packed)) a;
+	int s = ps2sdk_get_iop_fd(sock);
+
+	memcpy(a.file_id, file_id, 16);
+	a.session_id = session_id;
+	a.tree_id = tree_id;
+	a.fd = -1;
+	if (fd >= 0 && (a.fd = ps2sdk_get_iop_fd(fd)) < 0)
+		return -1; /* not a file of the IOP's iomanX */
+	if (s < 0 || ps2ip_offload(OFFLOAD_OP_REGISTER, s, &a, sizeof(a)) < 0)
+		return -1;
+	return 0;
+}
+
+void ps2_offload_unregister(int sock, const uint8_t file_id[16])
+{
+	uint8_t arg[16];
+	uint32_t st[4], b[12] = { 0 }; /* ps2ips' offload_stats; ps2ip-nm's bulk counters */
+	int s = ps2sdk_get_iop_fd(sock);
+
+	if (s < 0)
+		return;
+	memcpy(arg, file_id, 16);
+	ps2ip_offload(OFFLOAD_OP_UNREGISTER, s, arg, sizeof(arg));
+	if (smbd_trace && ps2ip_offload(OFFLOAD_OP_STATS, s, st, sizeof(st)) == 0 &&
+	    ps2ip_offload(OFFLOAD_OP_BULK, s, b, sizeof(b)) == 0)
+		smbd_log("offload on socket %d: %lu READs answered on the IOP (%lu KiB), %lu PDUs to the EE, %lu drive "
+		         "errors; bulk: %lu segments in %lu ms, %lu of %lu pure ACKs taken, %lu sent again, %lu timeouts",
+		         sock, (unsigned long)st[0], (unsigned long)st[1], (unsigned long)st[2], (unsigned long)st[3],
+		         (unsigned long)b[3], (unsigned long)b[6] / 1000, (unsigned long)b[1], (unsigned long)b[0],
+		         (unsigned long)b[7], (unsigned long)b[8]);
+}
+#endif
+
 #ifdef SMBD_PS2_EXEC
 #include <elf-loader.h>
 
