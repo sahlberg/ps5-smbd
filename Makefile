@@ -64,7 +64,14 @@ PS2IPS_IRX ?= .deps/ps2/irx/ps2ips.irx
 # lwIP on the IOP: ours, with a TCP send buffer of PS2IP_NM_SND_SEGS segments (ps2sdk's: 4; at most 44)
 PS2IP_NM_IRX ?= .deps/ps2/irx/ps2ip-nm.irx
 PS2IP_NM_SND_SEGS ?= 32
+# its TCP receive window: with PS2_OFFLOAD 12 segments, what SMAP's 16 KiB receive buffer takes in one burst (the
+# IOP takes WRITEs as fast as they come, and a wider window has a wired client send more back to back than the
+# driver drains: frames lost, retransmission timeouts)
+ifneq ($(PS2_OFFLOAD),)
+PS2IP_NM_TCP_WND ?= 17520
+else
 PS2IP_NM_TCP_WND ?= 65535
+endif
 PS2IP_NM_POOL ?= 64
 # bytes one recv()/send() RPC moves in our ps2ips.irx; with ps2sdk's own (PS2IPS_IRX=...) at most 992 (its bug)
 PS2IPS_BUFF_SIZE ?= 16384

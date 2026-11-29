@@ -713,7 +713,7 @@ static int open_file(struct smb2_server *srvr, struct smb2_context *smb2, struct
 		smb2_get_session_id(smb2, &session_id);
 		if (ps2_offload_register((int)smb2_get_fd(smb2), rep->file_id, session_id,
 		                         smb2_get_last_request_tree_id(smb2), h->null_read ? -1 : h->fd,
-		                         (read_only && !h->null_read) ? path : NULL) == 0) {
+		                         (read_only && !h->null_read) ? path : NULL, !read_only) == 0) {
 			h->offload_sock = (int)smb2_get_fd(smb2);
 			memcpy(h->offload_fid, rep->file_id, SMB2_FD_SIZE);
 		}

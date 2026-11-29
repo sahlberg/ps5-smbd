@@ -1087,13 +1087,14 @@ void ps2_offload_connection(int fd)
 }
 
 int ps2_offload_register(int sock, const uint8_t file_id[16], uint64_t session_id, uint32_t tree_id, int fd,
-                         const char *path)
+                         const char *path, int writable)
 {
 	struct { /* ps2ips' offload_register_arg; the EE is little endian, as SMB2 is */
 		uint8_t file_id[16];
 		uint64_t session_id;
 		uint32_t tree_id;
 		int32_t fd;
+		uint32_t flags; /* 1: OFFLOAD_FILE_WRITABLE */
 		char path[256];
 	} __attribute__((packed)) a;
 	int s = ps2sdk_get_iop_fd(sock);
@@ -1103,6 +1104,7 @@ int ps2_offload_register(int sock, const uint8_t file_id[16], uint64_t session_i
 	a.session_id = session_id;
 	a.tree_id = tree_id;
 	a.fd = -1;
+	a.flags = writable ? 1 : 0;
 	/* a read-only file the IOP may read ahead itself, by this path with a descriptor of its own: the hard drive's
 	   APA partitions by their PFS mount point (mounted: the file is open), the others as they are */
 	if (path != NULL) {
@@ -1126,7 +1128,7 @@ int ps2_offload_register(int sock, const uint8_t file_id[16], uint64_t session_i
 void ps2_offload_unregister(int sock, const uint8_t file_id[16])
 {
 	uint8_t arg[16];
-	uint32_t st[4], b[12] = { 0 }; /* ps2ips' offload_stats; ps2ip-nm's bulk counters */
+	uint32_t st[6], b[12] = { 0 }; /* ps2ips' offload_stats; ps2ip-nm's bulk counters */
 	int s = ps2sdk_get_iop_fd(sock);
 
 	if (s < 0)
@@ -1135,10 +1137,11 @@ void ps2_offload_unregister(int sock, const uint8_t file_id[16])
 	ps2ip_offload(OFFLOAD_OP_UNREGISTER, s, arg, sizeof(arg));
 	if (smbd_trace && ps2ip_offload(OFFLOAD_OP_STATS, s, st, sizeof(st)) == 0 &&
 	    ps2ip_offload(OFFLOAD_OP_BULK, s, b, sizeof(b)) == 0)
-		smbd_log("offload on socket %d: %lu READs answered on the IOP (%lu KiB), %lu PDUs to the EE, %lu drive "
-		         "errors; bulk: %lu segments in %lu ms, %lu of %lu pure ACKs taken, %lu sent again, %lu timeouts, "
-		         "%lu waits for the drive",
-		         sock, (unsigned long)st[0], (unsigned long)st[1], (unsigned long)st[2], (unsigned long)st[3],
+		smbd_log("offload on socket %d: %lu READs answered on the IOP (%lu KiB), %lu WRITEs taken (%lu KiB), %lu "
+		         "PDUs to the EE, %lu drive errors; bulk: %lu segments in %lu ms, %lu of %lu pure ACKs taken, %lu "
+		         "sent again, %lu timeouts, %lu waits for the drive",
+		         sock, (unsigned long)st[0], (unsigned long)st[1], (unsigned long)st[4], (unsigned long)st[5],
+		         (unsigned long)st[2], (unsigned long)st[3],
 		         (unsigned long)b[3], (unsigned long)b[6] / 1000, (unsigned long)b[1], (unsigned long)b[0],
 		         (unsigned long)b[7], (unsigned long)b[8], (unsigned long)b[10]);
 }

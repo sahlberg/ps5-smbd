@@ -9,6 +9,12 @@ buffers are free; the bulk path sends from the ring and gives back what is ackno
 there nor on its way starts the reading over at it, from a 4 KiB boundary (whole sectors, which the hard
 drive reads by DMA into aligned memory). Other files' data goes through lwIP's send(). A WRITE or SET_INFO
 passing to the EE drops what was read ahead.
+Plain unsigned WRITEs to files registered writable (OFFLOAD_FILE_WRITABLE) are taken here too: their data
+goes into the same ring's buffers (from the file offset's place in a 4 KiB block), a writer thread writes each
+full buffer with the EE's fd, and each WRITE is answered when all its data is written (or with the error).
+While every buffer waits for the drive, nothing more is taken from lwIP: its receive window closes and the
+client waits. Before any other PDU goes to the EE, the WRITEs taken so far are written. Files whose writes are
+dropped (fd -1, ps2-smbd's smbd-null) take the data and answer at once.
 - select() advances such sockets and reports them readable only for bytes meant for the EE.
 - "Nothing now" reaches the EE's recv() as EAGAIN (the ps2ips glue made every failure ENFILE).
 - A connection the offload found reset keeps reporting ECONNRESET through getsockopt(SO_ERROR): lwIP hands
@@ -22,7 +28,7 @@ Applies after the other ps2sdk-ps2ips-* patches.
 diff -ruN a/common/include/ps2ip_rpc.h b/common/include/ps2ip_rpc.h
 --- a/common/include/ps2ip_rpc.h
 +++ b/common/include/ps2ip_rpc.h
-@@ -46,6 +46,41 @@
+@@ -46,6 +46,45 @@
      PS2IPS_ID_COUNT
  };
  
@@ -34,6 +40,7 @@ diff -ruN a/common/include/ps2ip_rpc.h b/common/include/ps2ip_rpc.h
 +#define OFFLOAD_OP_REGISTER	2	/* answer READs of a file here: arg is an offload_register_arg */
 +#define OFFLOAD_OP_UNREGISTER	3	/* no longer: arg is the FileId (16 bytes) */
 +#define OFFLOAD_OP_STATS	4	/* the socket's counters: arg becomes an offload_stats */
++#define OFFLOAD_FILE_WRITABLE	1	/* offload_register_arg.flags */
 +#define OFFLOAD_OP_BULK		5	/* ps2ip-nm's bulk path: arg becomes its counters (12 u32), or with arg's first u32
 +				   0xFA11 the record of the last bulk send that failed (and is cleared) */
 +
@@ -49,7 +56,8 @@ diff -ruN a/common/include/ps2ip_rpc.h b/common/include/ps2ip_rpc.h
 +    u8 file_id[16];
 +    u8 session_id[8];   /* as in the SMB2 header (little endian) */
 +    u8 tree_id[4];
-+    s32 fd;             /* the file's iomanX fd; -1: zeros */
++    s32 fd;             /* the file's iomanX fd; -1: zeros (and writes dropped) */
++    u32 flags;          /* OFFLOAD_FILE_WRITABLE: WRITEs to it are taken here too */
 +    char path[256];     /* the file's path for the IOP to read it ahead itself (read-only files), or "" */
 +} offload_register_arg;
 +
@@ -58,7 +66,9 @@ diff -ruN a/common/include/ps2ip_rpc.h b/common/include/ps2ip_rpc.h
 +    u32 reads;          /* READs answered on the IOP */
 +    u32 read_kb;
 +    u32 passed;         /* PDUs passed on to the EE */
-+    u32 errors;         /* drive errors in answered READs */
++    u32 errors;         /* drive errors in answered READs and WRITEs */
++    u32 writes;         /* WRITEs taken on the IOP */
++    u32 write_kb;
 +} offload_stats;
 +
  typedef struct
@@ -196,7 +206,7 @@ diff -ruN a/iop/tcpip/tcpips/src/imports.lst b/iop/tcpip/tcpips/src/imports.lst
  I_ps2ip_setconfig
  #ifdef PS2IP_DNS
  I_lwip_gethostbyname
-@@ -57,3 +61,22 @@
+@@ -57,3 +61,23 @@
  I_dns_getserver
  #endif
  ps2ip_IMPORTS_end
@@ -205,6 +215,7 @@ diff -ruN a/iop/tcpip/tcpips/src/imports.lst b/iop/tcpip/tcpips/src/imports.lst
 +I_iomanX_open
 +I_iomanX_close
 +I_iomanX_read
++I_iomanX_write
 +I_iomanX_lseek64
 +I_iomanX_lseek
 +iomanX_IMPORTS_end
@@ -222,7 +233,7 @@ diff -ruN a/iop/tcpip/tcpips/src/imports.lst b/iop/tcpip/tcpips/src/imports.lst
 diff -ruN a/iop/tcpip/tcpips/src/iomanx_min.h b/iop/tcpip/tcpips/src/iomanx_min.h
 --- a/iop/tcpip/tcpips/src/iomanx_min.h
 +++ b/iop/tcpip/tcpips/src/iomanx_min.h
-@@ -0,0 +1,23 @@
+@@ -0,0 +1,25 @@
 +/* The two iomanX calls offload.c needs, without iomanX.h: its inline read()/write()/close() would clash
 +   with lwIP's socket names. */
 +#ifndef IOMANX_MIN_H
@@ -234,6 +245,7 @@ diff -ruN a/iop/tcpip/tcpips/src/iomanx_min.h b/iop/tcpip/tcpips/src/iomanx_min.
 +extern int iomanX_open(const char *name, int flags, ...);
 +extern int iomanX_close(int fd);
 +extern int iomanX_read(int fd, void *ptr, int size);
++extern int iomanX_write(int fd, void *ptr, int size);
 +extern s64 iomanX_lseek64(int fd, s64 offset, int whence);
 +extern int iomanX_lseek(int fd, int offset, int whence);
 +
@@ -242,6 +254,7 @@ diff -ruN a/iop/tcpip/tcpips/src/iomanx_min.h b/iop/tcpip/tcpips/src/iomanx_min.
 +#define I_iomanX_open DECLARE_IMPORT(4, iomanX_open)
 +#define I_iomanX_close DECLARE_IMPORT(5, iomanX_close)
 +#define I_iomanX_read DECLARE_IMPORT(6, iomanX_read)
++#define I_iomanX_write DECLARE_IMPORT(7, iomanX_write)
 +#define I_iomanX_lseek64 DECLARE_IMPORT(30, iomanX_lseek64)
 +#define I_iomanX_lseek DECLARE_IMPORT(8, iomanX_lseek)
 +
@@ -262,7 +275,7 @@ diff -ruN a/iop/tcpip/tcpips/src/irx_imports.h b/iop/tcpip/tcpips/src/irx_import
 diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 --- a/iop/tcpip/tcpips/src/offload.c
 +++ b/iop/tcpip/tcpips/src/offload.c
-@@ -0,0 +1,994 @@
+@@ -0,0 +1,1356 @@
 +/*
 + * ps2-smbd's SMB2 offload (not in ps2sdk). For a socket the EE has enabled, ps2ips reads the TCP stream
 + * itself and splits it into SMB2 PDUs (a 4-byte length, the 64-byte header, the command's fixed part).
@@ -317,6 +330,16 @@ diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 +#define FLAG_SIGNED		0x00000008
 +#define STATUS_END_OF_FILE	0xC0000011
 +#define STATUS_UNEXPECTED_IO	0xC00000E9
++#define STATUS_DISK_FULL	0xC000007F
++#define WRITE_REQ		49			/* a WRITE request's fixed part (48 bytes, and its data) */
++#define WRITE_DATA		(SMB2_HDR + 48)		/* where a WRITE's data starts (its DataOffset) */
++#define WRITE_MAX		(8 * 1024 * 1024)	/* larger WRITEs go to the EE */
++#define WR_RESP_MAX		16			/* WRITEs taken here and not yet answered, all sockets */
++#define WR_WAIT_US		200
++#define WR_WAIT_MAX		25000			/* waits of WR_WAIT_US for the drive: 5 s, then give up */
++#define WRITER_PRIO		0x2c			/* above the RPC thread (0x30), which waits on it */
++#define WR_DATA_WAIT_US		100000			/* a WRITE's data waited for here, up to WR_DATA_WAITS times */
++#define WR_DATA_WAITS		50
 +
 +struct off_file {
 +	int used;
@@ -328,6 +351,7 @@ diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 +	int rfd;				/* our own read-only fd for reading ahead (the reader thread's), or -1 */
 +	s64 size;				/* the file's size when registered (read-only files) */
 +	s64 rpos;				/* rfd's position (the reader thread's) */
++	int writable;				/* WRITEs to it are taken here (fd -1: their data dropped) */
 +};
 +
 +struct off_sock {
@@ -348,8 +372,15 @@ diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 +	u8 out_nb[NB_HDR];
 +	int out_nb_have;
 +	u32 out_left;
++	/* a WRITE being taken here: its data still to come, where it goes, the ring buffer it fills (index + 1, 0:
++	   none) from wr_lead (the file offset's place in a RING_ALIGN block), its reply's slot */
++	u32 wr_left;
++	s64 wr_off, wr_buf_off;
++	struct off_file *wr_file;
++	int wr_buf, wr_resp;
++	u32 wr_lead, wr_fill;
 +	/* counters, for OFFLOAD_OP_STATS */
-+	u32 reads, read_kb, passed, errors;
++	u32 reads, read_kb, passed, errors, writes, write_kb;
 +};
 +
 +static struct off_sock socks[OFFLOAD_SOCKETS];
@@ -423,6 +454,7 @@ diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 +#define RING_FREE		0
 +#define RING_READING		1
 +#define RING_FULL		2
++#define RING_WRITE		3			/* a WRITE's data, for the writer thread */
 +#define READER_PRIO		0x2c			/* above the RPC thread (0x30), which waits on it */
 +
 +struct ring_buf {
@@ -616,14 +648,142 @@ diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 +	CpuResumeIntr(intr);
 +}
 +
++/* ---- WRITEs taken here ----
++   A WRITE to a writable registered file is taken off the socket here instead of by the EE: its data goes into
++   ring buffers (RING_WRITE; what was read ahead is dropped first), each full one queued to a writer thread
++   that writes it to the file with the EE's fd, and the WRITE is answered when all its data is written (or
++   with the error). When every buffer waits for the drive, the RPC thread waits for one and takes nothing from
++   lwIP meanwhile: lwIP's receive window closes and the client waits. Several WRITEs may be outstanding, so
++   the network and the drive keep working at the same time. */
++struct wr_resp {
++	int used, sock;
++	u8 req[SMB2_HDR];		/* the request's header, for the reply */
++	u32 len, status;
++	volatile int outstanding;	/* its buffers queued and not yet written */
++	int queued_all;			/* all its data is queued */
++};
++
++static struct wr_resp WrResp[WR_RESP_MAX];
++static struct {
++	int buf, fd, resp;
++	u32 lead, len;
++	s64 off;
++} WrJob[RING_BUFS];
++static volatile unsigned int WrHead, WrTail;	/* WrJob[] taken by the writer, queued */
++static int WrSema = -1, WrThreadId = -1;
++
++static void WriterThread(void *arg)
++{
++	(void)arg;
++	for (;;) {
++		WaitSema(WrSema);
++		while (WrHead != WrTail) {
++			int k = WrHead % RING_BUFS, n = -1, intr;
++			struct wr_resp *r = &WrResp[WrJob[k].resp];
++
++			if (file_seek(WrJob[k].fd, WrJob[k].off, 0 /* SEEK_SET */) == WrJob[k].off)
++				n = iomanX_write(WrJob[k].fd, Ring[WrJob[k].buf].data + WrJob[k].lead, (int)WrJob[k].len);
++			CpuSuspendIntr(&intr);
++			if (n != (int)WrJob[k].len && r->status == 0)
++				r->status = (n >= 0 || n == -28 /* ENOSPC */) ? STATUS_DISK_FULL : STATUS_UNEXPECTED_IO;
++			r->outstanding--;
++			Ring[WrJob[k].buf].state = RING_FREE;
++			WrHead++;
++			CpuResumeIntr(intr);
++		}
++	}
++}
++
++/* the ring and the writer thread, at the first writable file: 0, or -1 without them */
++static int WriterStart(void)
++{
++	iop_sema_t sema = { 0, 0, 0, 1 };	/* attr, option, initial, max */
++	iop_thread_t t;
++
++	if (WrThreadId >= 0)
++		return 0;
++	if (ReaderStart() < 0 || (WrSema < 0 && (WrSema = CreateSema(&sema)) < 0))
++		return -1;
++	memset(&t, 0, sizeof(t));
++	t.attr = TH_C;
++	t.thread = WriterThread;
++	t.stacksize = 0x2000;	/* the file system's write runs on it */
++	t.priority = WRITER_PRIO;
++	if ((WrThreadId = CreateThread(&t)) < 0 || StartThread(WrThreadId, NULL) < 0) {
++		WrThreadId = -1;
++		return -1;
++	}
++	return 0;
++}
++
++/* a free ring buffer for a WRITE's data, waiting for the drive to free one: its index, or -1 */
++static int wr_take_buf(void)
++{
++	int i, intr, waits;
++
++	for (waits = 0; waits < WR_WAIT_MAX; waits++) {
++		CpuSuspendIntr(&intr);
++		for (i = 0; i < RingCount; i++)
++			if (Ring[i].state == RING_FREE) {
++				Ring[i].state = RING_WRITE;
++				Ring[i].file = NULL;
++				break;
++			}
++		CpuResumeIntr(intr);
++		if (i < RingCount)
++			return i;
++		DelayThread(WR_WAIT_US);
++	}
++	return -1;
++}
++
++static void wr_queue(int buf, int fd, s64 off, u32 lead, u32 len, int resp)
++{
++	int k = WrTail % RING_BUFS, intr;
++
++	WrJob[k].buf = buf;
++	WrJob[k].fd = fd;
++	WrJob[k].off = off;
++	WrJob[k].lead = lead;
++	WrJob[k].len = len;
++	WrJob[k].resp = resp;
++	CpuSuspendIntr(&intr);
++	WrResp[resp].outstanding++;
++	WrTail++;
++	CpuResumeIntr(intr);
++	SignalSema(WrSema);
++}
++
++/* WRITEs taken on s and not yet answered (written: 0, or all of them) */
++static int wr_pending(int s, int written)
++{
++	int i;
++
++	for (i = 0; i < WR_RESP_MAX; i++)
++		if (WrResp[i].used && WrResp[i].sock == s && (!written || WrResp[i].outstanding > 0))
++			return 1;
++	return 0;
++}
++
++/* the data of s's WRITEs all written (before anything else of s goes on: the EE, a CLOSE) */
++static void wr_wait(int s)
++{
++	int waits;
++
++	for (waits = 0; wr_pending(s, 1) && waits < WR_WAIT_MAX; waits++)
++		DelayThread(WR_WAIT_US);
++}
++
 +/* a registered file is no longer answered here: the reading ahead stops, its fd is closed once no read of it
-+   runs */
++   runs; WRITEs to it taken here are written first */
 +static void file_drop(struct off_file *f)
 +{
 +	int i, intr, busy;
 +
 +	if (!f->used)
 +		return;
++	if (f->writable)
++		wr_wait(f->socket);
 +	f->used = 0;
 +	if (f->rfd < 0)
 +		return;
@@ -658,6 +818,13 @@ diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 +		return;
 +	if (socks[s].enabled)
 +		ps2ip_bulk_hook(s, 0);
++	/* WRITEs being taken or not yet answered: their data written (the writer uses their slots), then gone */
++	if (socks[s].wr_buf)
++		Ring[socks[s].wr_buf - 1].state = RING_FREE;
++	wr_wait(s);
++	for (i = 0; i < WR_RESP_MAX; i++)
++		if (WrResp[i].used && WrResp[i].sock == s)
++			WrResp[i].used = 0;
 +	memset(&socks[s], 0, sizeof(socks[s]));
 +	for (i = 0; i < OFFLOAD_FILES; i++)
 +		if (files[i].used && files[i].socket == s)
@@ -739,7 +906,7 @@ diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 +	put16(h + 4, SMB2_HDR);
 +	put16(h + 6, charge ? charge : 1);
 +	put32(h + 8, status);
-+	put16(h + 12, SMB2_READ_CMD);
++	memcpy(h + 12, req + 12, 2);		/* the request's command */
 +	put16(h + 14, credits > 0xf000 ? 0xffff : credits);
 +	put32(h + 16, FLAG_REPLY);
 +	memcpy(h + 24, req + 24, 8);		/* MessageId */
@@ -963,18 +1130,192 @@ diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 +	return st->out_left == 0 && st->out_nb_have == 0;
 +}
 +
++/* the WRITE in st->hdr, when it is to be taken here: its file */
++static struct off_file *write_to_take(int s, struct off_sock *st)
++{
++	const u8 *req = st->hdr + NB_HDR, *wr = req + SMB2_HDR;
++	struct off_file *f;
++	u32 len;
++
++	if (st->hdr_have < PEEK_MAX)
++		return NULL;
++	if (req[0] != 0xFE || req[1] != 'S' || req[2] != 'M' || req[3] != 'B' || le16(req + 4) != SMB2_HDR)
++		return NULL;
++	if (le16(req + 12) != SMB2_WRITE_CMD || le32(req + 20) != 0 ||
++	    (le32(req + 16) & (FLAG_REPLY | FLAG_ASYNC | FLAG_RELATED | FLAG_SIGNED)))
++		return NULL;
++	len = le32(wr + 4);
++	if (le16(wr) != WRITE_REQ || le16(wr + 2) != WRITE_DATA || len == 0 || len > WRITE_MAX ||
++	    le32(wr + 32) != 0 /* Channel */ || le16(wr + 42) != 0 /* its info */ ||
++	    st->pdu_total < NB_HDR + WRITE_DATA + len)
++		return NULL;
++	f = file_of(s, wr + 16);
++	if (!f || !f->writable || differ(f->session_id, req + 40, 8) || differ(f->tree_id, req + 36, 4))
++		return NULL;
++	return f;
++}
++
++/* where the WRITE's next bytes go and how many fit there: a ring buffer (a free one waited for), or for a
++   file whose writes are dropped out_buf's data part; NULL when no buffer came */
++static u8 *wr_room(struct off_sock *st, u32 *room)
++{
++	if (st->wr_file->fd < 0) {
++		out_zeroed = -1;
++		*room = MIN(st->wr_left, CHUNK);
++		return out_buf + NB_HDR + SMB2_HDR + 16;
++	}
++	if (!st->wr_buf) {
++		int b = wr_take_buf();
++
++		if (b < 0)
++			return NULL;
++		st->wr_buf = b + 1;
++		st->wr_buf_off = st->wr_off;
++		/* the data where the file system writes whole sectors from aligned memory (the hard drive's DMA) */
++		st->wr_lead = (u32)(st->wr_off & (RING_ALIGN - 1));
++		st->wr_fill = 0;
++	}
++	*room = MIN(st->wr_left, RING_BUF_SIZE - st->wr_lead - st->wr_fill);
++	return Ring[st->wr_buf - 1].data + st->wr_lead + st->wr_fill;
++}
++
++/* n of the WRITE's bytes put where wr_room() said: a full buffer, or the last, to the writer */
++static void wr_took(struct off_sock *st, u32 n)
++{
++	st->wr_left -= n;
++	st->wr_off += n;
++	if (st->wr_file->fd >= 0) {
++		st->wr_fill += n;
++		if (st->wr_lead + st->wr_fill == RING_BUF_SIZE || st->wr_left == 0) {
++			wr_queue(st->wr_buf - 1, st->wr_file->fd, st->wr_buf_off, st->wr_lead, st->wr_fill, st->wr_resp);
++			st->wr_buf = 0;
++		}
++	}
++	if (st->wr_left == 0)
++		WrResp[st->wr_resp].queued_all = 1;
++}
++
++/* the replies of s's WRITEs that are written (not in the middle of the EE's reply) */
++static void wr_answer(int s, struct off_sock *st)
++{
++	int i;
++
++	if (!between_replies(st))
++		return;
++	for (i = 0; i < WR_RESP_MAX; i++) {
++		struct wr_resp *r = &WrResp[i];
++
++		if (!r->used || r->sock != s || !r->queued_all || r->outstanding > 0)
++			continue;
++		if (r->status != 0) {
++			send_error(s, r->req, r->status);
++			st->errors++;
++		} else {
++			u8 *b = out_buf + NB_HDR + SMB2_HDR;
++
++			make_header(r->req, 0, WRITE_REQ - 32);	/* 17: its StructureSize */
++			memset(b, 0, 17);
++			put16(b, 17);
++			put32(b + 4, r->len);
++			out_zeroed = -1;
++			send_all(s, out_buf, NB_HDR + SMB2_HDR + 17);
++			st->writes++;
++			st->write_kb += r->len >> 10;
++		}
++		r->used = 0;
++	}
++}
++
++/* a WRITE taken here from st->hdr (the data that came with it too): 0, or -1 when there is no slot for its
++   reply now (it is then the EE's) */
++static int wr_start(int s, struct off_sock *st, struct off_file *f)
++{
++	const u8 *req = st->hdr + NB_HDR, *wr = req + SMB2_HDR;
++	u32 len = le32(wr + 4), have = st->hdr_have - (NB_HDR + WRITE_DATA);
++	int i, waits;
++
++	for (waits = 0;; waits++) {
++		for (i = 0; i < WR_RESP_MAX && WrResp[i].used; i++)
++			;
++		if (i < WR_RESP_MAX)
++			break;
++		wr_answer(s, st);
++		if (waits >= WR_WAIT_MAX)
++			return -1;
++		DelayThread(WR_WAIT_US);
++	}
++	if (RingCount > 0)
++		RingForget();	/* the buffers for the WRITE's data; what was read ahead may change */
++	memset(&WrResp[i], 0, sizeof(WrResp[i]));
++	WrResp[i].used = 1;
++	WrResp[i].sock = s;
++	memcpy(WrResp[i].req, req, SMB2_HDR);
++	WrResp[i].len = len;
++	st->wr_resp = i;
++	st->wr_file = f;
++	st->wr_left = len;
++	st->wr_off = (s64)((u64)le32(wr + 12) << 32 | le32(wr + 8));
++	st->wr_buf = 0;
++	st->skip_left = st->pdu_total - (NB_HDR + WRITE_DATA + len);	/* padding after the data */
++	while (have > 0) {
++		u32 room;
++		u8 *p = wr_room(st, &room);
++
++		if (p == NULL)
++			return -1;	/* (cannot be: the ring was just freed) */
++		room = MIN(room, have);
++		memcpy(p, st->hdr + NB_HDR + WRITE_DATA + (st->hdr_have - (NB_HDR + WRITE_DATA) - have), room);
++		wr_took(st, room);
++		have -= room;
++	}
++	return 0;
++}
++
++static int wait_readable(int s, int usec);
++
 +/* Take PDUs from lwIP until there are bytes for the EE, or no more for now. READs to answer are
 +   answered on the way, unless the EE is in the middle of a reply: then the READ waits (st->deferred)
 +   and nothing more is taken. Returns the bytes taken from lwIP. */
 +static int advance(int s, struct off_sock *st)
 +{
-+	int taken = 0;
++	int taken = 0, data_waits = 0;
 +
 +	for (;;) {
 +		int n;
 +
 +		if (st->stage_pos < st->stage_len || st->fwd_left > 0 || st->closed)
 +			return taken;
++		if (wr_pending(s, 0))
++			wr_answer(s, st);
++		if (st->wr_left > 0) {
++			/* a WRITE's data, into a buffer (waiting for the drive to free one) */
++			u32 room;
++			u8 *p = wr_room(st, &room);
++
++			if (p == NULL) {
++				/* the drive took nothing for seconds: the connection is given up */
++				st->closed = 1;
++				st->closed_ret = -1;
++				return taken;
++			}
++			n = recv(s, p, room, MSG_DONTWAIT);
++			if (n <= 0) {
++				if (n == 0 || sock_failed(s)) {
++					st->closed = 1;
++					st->closed_ret = n;
++					return taken;
++				}
++				/* the rest of the WRITE is on its way: waited for here, not by the EE coming back for each
++				   segment (an RPC each) */
++				if (++data_waits <= WR_DATA_WAITS && wait_readable(s, WR_DATA_WAIT_US))
++					continue;
++				return taken;
++			}
++			data_waits = 0;
++			wr_took(st, (u32)n);
++			taken += n;
++			continue;
++		}
 +		if (st->skip_left > 0) {
 +			u8 pad[READ_PAD_MAX];
 +
@@ -1016,6 +1357,21 @@ diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 +			if (n == 0 || sock_failed(s)) {
 +				st->closed = 1;
 +				st->closed_ret = n;
++				return taken;
++			}
++			/* a client that waits for the replies to its WRITEs sends nothing more: they go out as their data
++			   is written (and what the client sends meanwhile is taken) */
++			if (st->hdr_have == 0 && wr_pending(s, 0) && between_replies(st)) {
++				int waits, more = 0;
++
++				for (waits = 0; waits < WR_WAIT_MAX && wr_pending(s, 0) && !more; waits++) {
++					wr_answer(s, st);
++					if (wr_pending(s, 0))
++						more = wait_readable(s, WR_WAIT_US);
++				}
++				wr_answer(s, st);
++				if (more)
++					continue;
 +			}
 +			return taken;
 +		}
@@ -1027,6 +1383,15 @@ diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 +		}
 +		if (!st->hdr_need || st->hdr_have < st->hdr_need)
 +			continue;
++		{
++			struct off_file *wf = write_to_take(s, st);
++
++			if (wf && wr_start(s, st, wf) == 0) {
++				st->hdr_have = 0;
++				st->hdr_need = 0;
++				continue;
++			}
++		}
 +		{
 +			struct off_file *f = read_to_answer(s, st);
 +
@@ -1046,6 +1411,11 @@ diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 +			}
 +		}
 +pass_on:
++		/* the EE sees the file as the WRITEs taken here left it */
++		if (wr_pending(s, 0)) {
++			wr_wait(s);
++			wr_answer(s, st);
++		}
 +		note_close(s, st);
 +		memcpy(st->stage, st->hdr, st->hdr_have);
 +		st->stage_len = st->hdr_have;
@@ -1167,7 +1537,9 @@ diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 +			st->out_nb_have = 0;
 +		}
 +	}
-+	/* a READ waiting for the end of this reply */
++	/* WRITEs answered and a READ waiting for the end of this reply */
++	if (between_replies(st) && wr_pending(s, 0))
++		wr_answer(s, st);
 +	if (st->deferred && between_replies(st))
 +		advance(s, st);
 +}
@@ -1210,6 +1582,7 @@ diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 +		memcpy(f->session_id, a->session_id, 8);
 +		memcpy(f->tree_id, a->tree_id, 4);
 +		f->fd = a->fd;
++		f->writable = (a->flags & OFFLOAD_FILE_WRITABLE) && (a->fd < 0 || WriterStart() == 0);
 +		f->rfd = -1;
 +		f->size = 0;
 +		f->rpos = -1;
@@ -1251,6 +1624,8 @@ diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 +			o->read_kb = st->read_kb;
 +			o->passed = st->passed;
 +			o->errors = st->errors;
++			o->writes = st->writes;
++			o->write_kb = st->write_kb;
 +			result = 0;
 +		}
 +		break;
