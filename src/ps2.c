@@ -1749,7 +1749,7 @@ void ps2_bench_text(unsigned char *buf, size_t len, unsigned long long offset)
 void ps2_offload_unregister(int sock, const uint8_t file_id[16])
 {
 	uint8_t arg[16];
-	uint32_t st[11] = { 0 }, b[41] = { 0 }; /* ps2ips' offload_stats; ps2ip-nm's bulk counters, the SMAP driver's timing */
+	uint32_t st[11] = { 0 }, b[42] = { 0 }; /* ps2ips' offload_stats; ps2ip-nm's bulk counters, the SMAP driver's timing */
 	int s = ps2sdk_get_iop_fd(sock);
 
 	if (sums_open_files > 0)
@@ -1764,14 +1764,14 @@ void ps2_offload_unregister(int sock, const uint8_t file_id[16])
 		smbd_log("offload on socket %d: %lu READs answered on the IOP (%lu KiB), %lu WRITEs taken (%lu KiB), %lu "
 		         "PDUs to the EE, %lu drive errors; bulk: %lu segments in %lu ms, %lu of %lu pure ACKs taken, %lu "
 		         "sent again, %lu timeouts, %lu waits for the drive, %lu sent from where the data lies; received past lwIP: %lu segments, %lu ACKs, %lu "
-		         "dropped, %lu window updates, %lu frames to lwIP, %lu copied in, %lu waits for room",
+		         "dropped, %lu window updates, %lu frames to lwIP, %lu copied in, %lu waits for room, %lu ACKs when the client paused",
 		         sock, (unsigned long)st[0], (unsigned long)st[1], (unsigned long)st[4], (unsigned long)st[5],
 		         (unsigned long)st[2], (unsigned long)st[3],
 		         (unsigned long)b[3], (unsigned long)b[6] / 1000, (unsigned long)b[1], (unsigned long)b[0],
 		         (unsigned long)b[7], (unsigned long)b[8], (unsigned long)b[10], (unsigned long)b[18],
 		         (unsigned long)b[11],
 		         (unsigned long)b[12], (unsigned long)b[13], (unsigned long)b[14], (unsigned long)b[15],
-		         (unsigned long)b[16], (unsigned long)b[17]);
+		         (unsigned long)b[16], (unsigned long)b[17], (unsigned long)b[41]);
 	/* the bulk sends' time (16-cycle units of 36.864 MHz: / 2304 is ms) */
 	if (smbd_trace && b[3] != 0)
 		smbd_log("bulk send time, ms: polling Rx %lu, drive pump %lu, building segments %lu, to the SMAP %lu, "

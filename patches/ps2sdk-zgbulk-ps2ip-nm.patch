@@ -19,6 +19,9 @@ The send builds the next segments while the SMAP's DMA (or the source's: struct 
 takes its ACKs in the SMAP's buffer (SmapRxPollHdr()), and lays its segments on the source's grid when the
 source has a table of their sums (sum(), grid_step): their data is then not summed. BULK_PROF (PS2_PROF=1):
 where its time goes, in the trace log.
+The bulk receive also acknowledges when the client pauses (Rx empty for two polls, data not acknowledged): a
+client in slow start or after a timeout sends fewer segments than the next count. Its ACKs carry lwIP's
+sequence number as it is then (lwIP sends the replies to earlier WRITEs meanwhile).
 
 diff -ruN a/iop/tcpip/tcpip/Makefile b/iop/tcpip/tcpip/Makefile
 --- a/iop/tcpip/tcpip/Makefile
@@ -102,7 +105,7 @@ diff -ruN a/iop/tcpip/tcpip-netman/src/ps2ip.c b/iop/tcpip/tcpip-netman/src/ps2i
  #include "lwip/prot/dhcp.h"
  #include "lwip/netif.h"
  #include "lwip/dhcp.h"
-@@ -262,8 +265,1222 @@
+@@ -262,8 +265,1250 @@
  	pbuf_free(packet);
  }
  
@@ -845,6 +848,7 @@ diff -ruN a/iop/tcpip/tcpip-netman/src/ps2ip.c b/iop/tcpip/tcpip-netman/src/ps2i
 +static struct
 +{
 +	u32 segs, acks, drops, wupd, passed, bounced, waits, ackfail;
++	u32 idle_acks;	/* ACKs sent because the client stopped sending */
 +} RecvStats;
 +
 +/* the ACK frame, built once a receive (our seq does not move, its IP ID stays, so the IP header and its checksum
@@ -891,11 +895,17 @@ diff -ruN a/iop/tcpip/tcpip-netman/src/ps2ip.c b/iop/tcpip/tcpip-netman/src/ps2i
 +}
 +static u32 RecvAckSum;
 +
++/* the connection of the bulk receive running, and the sequence number its ACK frame carries (RecvAckPrep()) */
++static struct tcp_pcb *RecvPcb;
++static u32 RecvAckSeq;
++static u32 RecvAcked;	/* the last ACK's nxt */
++
 +static void RecvAckPrep(u32 seq)
 +{
 +	u8 *f = RecvAckFrame, *ip = f + 14, *tcp = ip + 20;
 +	u32 sum, w;
 +
++	RecvAckSeq = seq;
 +	memcpy(f, Bulk.tmpl, BULK_HDRS);
 +	w = BulkHalf(20 + 20);
 +	*(u16 *)(void *)(ip + 2) = (u16)w;
@@ -926,6 +936,11 @@ diff -ruN a/iop/tcpip/tcpip-netman/src/ps2ip.c b/iop/tcpip/tcpip-netman/src/ps2i
 +	u32 a = BulkHalf(nxt >> 16), b = BulkHalf(nxt & 0xffff), c = BulkHalf(wnd);
 +	int tries, r = 0;
 +
++	/* our sequence number as lwIP has it now: it sends meanwhile (the replies to earlier WRITEs, by SMAP's queue).
++	   An ACK whose number the client has already passed is outside its window: Linux drops it unread (and sends
++	   a duplicate ACK), and the client, its segment never acknowledged, sent it again until the receive gave up */
++	if (RecvPcb != NULL && RecvPcb->snd_nxt != RecvAckSeq)
++		RecvAckPrep(RecvPcb->snd_nxt);
 +	*(u16 *)(void *)(tcp + 8) = (u16)a;
 +	*(u16 *)(void *)(tcp + 10) = (u16)b;
 +	*(u16 *)(void *)(tcp + 14) = (u16)c;
@@ -935,6 +950,7 @@ diff -ruN a/iop/tcpip/tcpip-netman/src/ps2ip.c b/iop/tcpip/tcpip-netman/src/ps2i
 +	if (r != 1)
 +		RecvStats.ackfail++;
 +	RecvStats.acks++;
++	RecvAcked = nxt;
 +}
 +
 +/* what lwIP holds of the connection, not yet read, into the sink (up to end), waiting for room as needed (the
@@ -1009,6 +1025,7 @@ diff -ruN a/iop/tcpip/tcpip-netman/src/ps2ip.c b/iop/tcpip/tcpip-netman/src/ps2i
 +	struct lwip_sock *sock;
 +	struct tcp_pcb *pcb;
 +	u32 hdr[16], nxt, end, edge, seq_out, last_progress, segs = 0, start, last_seq = 0, last_plen = 0, why = 0, high;
++	u32 idle = 0;
 +	u8 remote[4], local[4];
 +	u16 lport, rport;
 +	int result = -1, pass = 0, spins = 0, progressed = 0;
@@ -1051,6 +1068,7 @@ diff -ruN a/iop/tcpip/tcpip-netman/src/ps2ip.c b/iop/tcpip/tcpip-netman/src/ps2i
 +	}
 +	high = nxt;	/* the furthest the client has sent: past nxt, it lost a frame and sends again from nxt */
 +	/* the window opened at once */
++	RecvPcb = pcb;
 +	RecvAckPrep(seq_out);
 +	edge = nxt + RecvWindow(sink, nxt, end);
 +	RecvAck(nxt, edge - nxt);
@@ -1069,6 +1087,16 @@ diff -ruN a/iop/tcpip/tcpip-netman/src/ps2ip.c b/iop/tcpip/tcpip-netman/src/ps2i
 +				edge = nxt + w;
 +				RecvAck(nxt, w);
 +				RecvStats.wupd++;
++			} else if (++idle >= 2 && RecvAcked != nxt) {
++				/* the client has stopped sending (some 0.3 ms with nothing: its congestion window is spent)
++				   with data of it not acknowledged: acknowledged now, the delayed ACK a receiver owes. The
++				   ACKs above go by counts of segments; a client in slow start (a new connection) or after a
++				   timeout sends fewer than the next count and waited for its retransmission timer each time,
++				   doubling it, until the receive gave up */
++				if (TCP_SEQ_GT(nxt + w, edge))
++					edge = nxt + w;
++				RecvAck(nxt, edge - nxt);
++				RecvStats.idle_acks++;
 +			}
 +			if ((++spins & 63) == 0) {
 +				u32 now = BulkNowUs();
@@ -1084,6 +1112,7 @@ diff -ruN a/iop/tcpip/tcpip-netman/src/ps2ip.c b/iop/tcpip/tcpip-netman/src/ps2i
 +			DelayThread(RECV_IDLE_US);
 +			continue;
 +		}
++		idle = 0;
 +		/* the connection's TCP over IPv4 without options or fragments; anything else is lwIP's */
 +		if (n < 14 + 20 + 20 || be16_at(f + 12) != 0x0800 || ip[0] != 0x45 || ip[9] != 6 ||
 +		    (be16_at(ip + 6) & 0x3fff) != 0 || memcmp(ip + 12, remote, 4) != 0 || memcmp(ip + 16, local, 4) != 0 ||
@@ -1224,6 +1253,7 @@ diff -ruN a/iop/tcpip/tcpip-netman/src/ps2ip.c b/iop/tcpip/tcpip-netman/src/ps2i
 +		RecvFail[11] = RecvStats.ackfail << 16 | (RecvStats.acks & 0xffff);
 +	}
 +	/* lwIP goes on from where the data ended, with its own window from there */
++	RecvPcb = NULL;
 +	RecvSync(s, pcb, nxt);
 +	if (pass) {
 +		SmapRxDirectPass();
@@ -1276,7 +1306,7 @@ diff -ruN a/iop/tcpip/tcpip-netman/src/ps2ip.c b/iop/tcpip/tcpip-netman/src/ps2i
 +		return;
 +	}
 +	LOCK_TCPIP_CORE();
-+	memset(out, 0, 41 * sizeof(u32));
++	memset(out, 0, 42 * sizeof(u32));
 +	out[0] = BulkStats.pure_acks;
 +	out[1] = BulkStats.eaten;
 +	out[2] = BulkStats.acked;
@@ -1315,6 +1345,7 @@ diff -ruN a/iop/tcpip/tcpip-netman/src/ps2ip.c b/iop/tcpip/tcpip-netman/src/ps2i
 +	out[38] = BulkStats.t_pass;
 +	out[39] = BulkStats.t_rel;
 +	out[40] = BulkStats.t_ready;
++	out[41] = RecvStats.idle_acks;
 +	UNLOCK_TCPIP_CORE();
 +}
 +

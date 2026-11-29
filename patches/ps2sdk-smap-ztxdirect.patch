@@ -126,7 +126,7 @@ diff -ruN a/iop/network/smap/src/smap.c b/iop/network/smap/src/smap.c
          SmapDrivPrivData->TxDNVBDIndex++;
          SmapDrivPrivData->NumPacketsInTx--;
      }
-@@ -470,6 +471,260 @@
+@@ -470,6 +471,266 @@
  }
  
  #ifdef SMAP_RX_PACKETS_POLLING_MODE
@@ -337,6 +337,8 @@ diff -ruN a/iop/network/smap/src/smap.c b/iop/network/smap/src/smap.c
 +        DelayThread(20);
 +}
 +
++static unsigned int SmapRxReqsTick;
++
 +/* ps2-smbd (exports 7-10): the received frame at the head of Rx, taken by the caller (xfer.c: SmapRxNext()) */
 +int SmapRxDirectNext(u32 *hdr)
 +{
@@ -348,6 +350,10 @@ diff -ruN a/iop/network/smap/src/smap.c b/iop/network/smap/src/smap.c
 +    /* the frame SmapTxDirect() left (an ACK) made sendable and sent, first: Rx uses the DMA channel too */
 +    SmapTxFinish(&SmapDriverData);
 +    HandleTxIntr(&SmapDriverData);
++    /* what lwIP has queued meanwhile (the replies to earlier WRITEs), every 8th call: the bulk receive sends its
++       own frames (ACKs) seldom, and SmapTxDirect() looks at netman's queue only every 8th of those */
++    if (SmapDriverData.NumPacketsInTx < SMAP_BD_MAX_ENTRY / 2 && (++SmapRxReqsTick & 7) == 0)
++        HandleTxReqs(&SmapDriverData);
 +    if (SmapDriverData.NumPacketsInTx > 0)
 +        SMAP_EMAC3_SET32(SMAP_R_EMAC3_TxMODE0, SMAP_E3_TX_GNP_0);
 +    n = SmapRxNext(&SmapDriverData, hdr);
@@ -387,7 +393,7 @@ diff -ruN a/iop/network/smap/src/smap.c b/iop/network/smap/src/smap.c
  static unsigned int RxIntrPollingTimerCB(struct SmapDriverData *SmapDrivPrivData)
  {
      iSetEventFlag(SmapDrivPrivData->Dev9IntrEventFlag, SMAP_EVENT_INTR);
-@@ -557,7 +812,14 @@
+@@ -557,7 +818,14 @@
                      }
                      if (IntrReg & SMAP_INTR_RXEND) {
                          SMAP_REG16(SMAP_R_INTR_CLR) = SMAP_INTR_RXEND;
@@ -403,7 +409,7 @@ diff -ruN a/iop/network/smap/src/smap.c b/iop/network/smap/src/smap.c
                      }
                      if (IntrReg & SMAP_INTR_RXDNV) {
                          SMAP_REG16(SMAP_R_INTR_CLR) = SMAP_INTR_RXDNV;
-@@ -568,18 +830,43 @@
+@@ -568,18 +836,43 @@
                      }
                      if (IntrReg & SMAP_INTR_TXDNV) {
                          SMAP_REG16(SMAP_R_INTR_CLR) = SMAP_INTR_TXDNV;
@@ -453,7 +459,7 @@ diff -ruN a/iop/network/smap/src/smap.c b/iop/network/smap/src/smap.c
  #ifdef SMAP_RX_PACKETS_POLLING_MODE
              SpdIntrEnable(SMAP_INTR_EMAC3 | SMAP_INTR_RXDNV);
  
-@@ -600,11 +887,7 @@
+@@ -600,11 +893,7 @@
              SpdIntrEnable(DEV9_SMAP_INTR_MASK2);
  #endif
  
@@ -466,7 +472,7 @@ diff -ruN a/iop/network/smap/src/smap.c b/iop/network/smap/src/smap.c
  
              // Do the link check, only if there has not been any incoming traffic in a while.
              if (PacketCount) {
-@@ -1627,7 +1910,7 @@
+@@ -1627,7 +1916,7 @@
  
      SMAP_EMAC3_SET32(SMAP_R_EMAC3_INTER_FRAME_GAP, 4);
      // Tx threshold, (12+1)*64=832.
