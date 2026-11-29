@@ -385,12 +385,12 @@ static int authorize(struct smb2_server *srvr, struct smb2_context *smb2, const 
 		return -1;
 	}
 #endif
-	if (!user || strcasecmp(user, SMBD_USER)) {
+	if (!user || strcasecmp(user, smbd_user)) {
 		smbd_log("login refused: user \"%s\" from %s", user ? user : "", workstation ? workstation : "?");
 		return -1;
 	}
 	smb2_set_user(smb2, user);
-	smb2_set_password(smb2, SMBD_PASSWORD);
+	smb2_set_password(smb2, smbd_password);
 	smbd_log("login: %s%s%s from %s", domain && *domain ? domain : "", domain && *domain ? "\\" : "", user,
 	         workstation ? workstation : "?");
 	return 0;

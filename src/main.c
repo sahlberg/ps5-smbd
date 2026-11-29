@@ -174,7 +174,7 @@ int sceSystemServiceParamGetString(int param_id, char *buf, size_t size);
 /* A crash leaves one line in the log, whether tracing is on or not: the signal, the faulting address and the
    instruction, as offsets from main() so `nm ps5-smbd.elf` places them, and the stack words that look like
    return addresses into this program (the build has no frame pointers to walk). */
-int main(void);
+int main(int argc, char *argv[]);
 
 static void on_crash(int sig, siginfo_t *si, void *ctx)
 {
@@ -257,16 +257,21 @@ static void pick_name(void)
 	smbd_log("console name \"%s\": \\\\%s, %s.local", name, smbd_name, names_label());
 }
 
-int main(void)
+char smbd_user[64] = SMBD_USER, smbd_password[64] = SMBD_PASSWORD;
+
+int main(int argc, char *argv[])
 {
 	static struct smb2_server server;
 	int err;
 
 #ifdef _EE
-	if (ps2_init() < 0) {
+	if (ps2_init(argc > 0 && argv != NULL ? argv[0] : NULL) < 0) {
 		for (;;)
 			sleep(60); /* leave the reason on the screen */
 	}
+#else
+	(void)argc;
+	(void)argv;
 #endif
 #ifndef SMBD_HOST
 	sceKernelSetProcessName("ps5-smbd.elf");
@@ -313,7 +318,7 @@ int main(void)
 #define DRIVES " (and its drives)"
 #endif
 	smbd_log("starting on port %d: \\\\%s\\%s and \\%s" DRIVES ", login %s", SMBD_PORT, smbd_name,
-	         smbd_shares[0].name, smbd_shares[1].name, SMBD_USER);
+	         smbd_shares[0].name, smbd_shares[1].name, smbd_user);
 	err = smb2_serve_port(&server, SMBD_MAX_CLIENTS, on_new_client, NULL);
 	smbd_log("stopped (%d): is another SMB server already on port %d?", err, SMBD_PORT);
 	{

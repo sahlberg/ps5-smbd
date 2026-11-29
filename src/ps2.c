@@ -122,8 +122,147 @@ static void say(const char *fmt, const char *arg)
 	printf(fmt, arg);
 }
 
-/* A fixed address (make ps2 PS2_IP=a.b.c.d PS2_GW=...), or DHCP when none is given. PCSX2's DEV9 sends the
-   PS2's frames out of a host interface with pcap, so the host's own DHCP server on it never sees them. */
+/* ---- ps2-smbd.cfg, next to the ELF: the address and the login -----------------------------------------
+   Lines of KEY = value, # for comments: IP (an address, or dhcp), NETMASK, GW, USERNAME, PASSWORD. Read once
+   at start, once the drives' drivers are loaded; what it does not set keeps the built-in value (make ps2
+   PS2_IP=... PS2_GW=..., else DHCP; login ps2 / ps2). */
+#define CONFIG_NAME "ps2-smbd.cfg"
+
+#ifdef SMBD_PS2_IP
+static char net_ip[16] = SMBD_PS2_IP, net_mask[16] = SMBD_PS2_NETMASK, net_gw[16] = SMBD_PS2_GW;
+#else
+static char net_ip[16] = "", net_mask[16] = "255.255.255.0", net_gw[16] = "0.0.0.0"; /* no address: DHCP */
+#endif
+static int config_password; /* the password is the file's: not shown on the screen */
+
+static int valid_ip(const char *s)
+{
+	unsigned int a, b, c, d;
+	char extra;
+
+	return sscanf(s, "%u.%u.%u.%u%c", &a, &b, &c, &d, &extra) == 4 && a < 256 && b < 256 && c < 256 && d < 256;
+}
+
+static char *trim(char *s)
+{
+	char *e;
+
+	while (*s == ' ' || *s == '\t')
+		s++;
+	e = s + strlen(s);
+	while (e > s && (e[-1] == ' ' || e[-1] == '\t' || e[-1] == '\r' || e[-1] == '\n'))
+		*--e = 0;
+	return s;
+}
+
+/* the file in the ELF's folder, and that folder: "mass:/x.elf" gives "mass:/ps2-smbd.cfg"; a hard drive
+   partition as launchers name it, "hdd0:PART:pfs:/APPS/x.elf", as the server's paths do, "hdd0:/PART/APPS/..."
+   (open() mounts it) */
+static int config_name(const char *self, char *out, size_t size, char *dir, size_t dir_size)
+{
+	const char *pfs, *cut;
+
+	if (self == NULL || *self == 0)
+		return -1;
+	if (!strncmp(self, "hdd", 3) && self[4] == ':' && (pfs = strstr(self, ":pfs:")) != NULL && pfs > self + 5) {
+		const char *part = self + 5, *rest = pfs + 5, *slash = strrchr(rest, '/');
+		int plen = (int)(pfs - part), dlen = slash ? (int)(slash - rest) : 0;
+
+		while (dlen > 0 && *rest == '/') {
+			rest++;
+			dlen--;
+		}
+		snprintf(dir, dir_size, "%.5s/%.*s%s%.*s", self, plen, part, dlen ? "/" : "", dlen, rest);
+	} else {
+		cut = strrchr(self, '/');
+		if (cut == NULL && (cut = strchr(self, ':')) == NULL)
+			return -1;
+		snprintf(dir, dir_size, "%.*s", (int)(cut - self + 1), self);
+	}
+	snprintf(out, size, "%s%s%s", dir, dir[strlen(dir) - 1] == '/' || dir[strlen(dir) - 1] == ':' ? "" : "/",
+	         CONFIG_NAME);
+	return 0;
+}
+
+static void config_load(const char *self)
+{
+	char path[192], dir[176], buf[2048], line[128], *p, *next;
+	struct stat st;
+	int fd, n, tries, lineno = 0;
+
+	if (config_name(self, path, sizeof(path), dir, sizeof(dir)) < 0) {
+		say("%s\n", "no " CONFIG_NAME ": the ELF's folder is not known");
+		return;
+	}
+	/* a USB drive is mounted a moment after its driver is loaded: its folder waited for */
+	if (!strncmp(dir, "mass", 4) || !strncmp(dir, "usb", 3))
+		for (tries = 0; stat(dir, &st) < 0 && tries < 10; tries++)
+			sleep_1s();
+	if ((fd = open(path, O_RDONLY)) < 0) {
+		say("no %s: built-in settings\n", path);
+		return;
+	}
+	n = (int)read(fd, buf, sizeof(buf) - 1);
+	close(fd);
+	if (n < 0) {
+		say("%s could not be read\n", path);
+		return;
+	}
+	buf[n] = 0;
+	say("settings from %s\n", path);
+	for (p = buf; p != NULL && *p; p = next) {
+		char *key, *value, *eq;
+
+		lineno++;
+		next = strchr(p, '\n');
+		if (next != NULL)
+			*next++ = 0;
+		if ((eq = strchr(p, '#')) != NULL)
+			*eq = 0;
+		key = trim(p);
+		if (*key == 0)
+			continue;
+		if ((eq = strchr(key, '=')) == NULL) {
+			snprintf(line, sizeof(line), "line %d: no '=' (KEY = value)", lineno);
+			say("%s\n", line);
+			continue;
+		}
+		*eq = 0;
+		value = trim(eq + 1);
+		key = trim(key);
+		if (!strcasecmp(key, "IP") && !strcasecmp(value, "dhcp")) {
+			net_ip[0] = 0;
+		} else if (!strcasecmp(key, "IP") || !strcasecmp(key, "NETMASK") || !strcasecmp(key, "GW") ||
+		           !strcasecmp(key, "GATEWAY")) {
+			char *to = !strcasecmp(key, "IP") ? net_ip : !strcasecmp(key, "NETMASK") ? net_mask : net_gw;
+
+			if (!valid_ip(value)) {
+				snprintf(line, sizeof(line), "line %d: %s: not an address: %.40s", lineno, key, value);
+				say("%s\n", line);
+				continue;
+			}
+			snprintf(to, 16, "%s", value);
+		} else if (!strcasecmp(key, "USERNAME") || !strcasecmp(key, "USER") || !strcasecmp(key, "PASSWORD")) {
+			int is_user = strcasecmp(key, "PASSWORD") != 0;
+
+			if (*value == 0 || strlen(value) >= sizeof(smbd_user)) {
+				snprintf(line, sizeof(line), "line %d: %s: empty or too long", lineno, key);
+				say("%s\n", line);
+				continue;
+			}
+			snprintf(is_user ? smbd_user : smbd_password, sizeof(smbd_user), "%s", value);
+			if (!is_user)
+				config_password = 1;
+		} else {
+			snprintf(line, sizeof(line), "line %d: unknown setting %.40s", lineno, key);
+			say("%s\n", line);
+		}
+	}
+}
+
+/* A fixed address (IP in ps2-smbd.cfg, or make ps2 PS2_IP=a.b.c.d PS2_GW=...), or DHCP when none is given.
+   PCSX2's DEV9 sends the PS2's frames out of a host interface with pcap, so the host's own DHCP server on it
+   never sees them. */
 #ifdef SMBD_PS2_LOGHOST
 /* "a.b.c.d" as an address in network order (for a sockaddr_in) */
 static uint32_t dotted_net(const char *text)
@@ -146,17 +285,12 @@ static void dotted(const char *text, struct ip4_addr *out)
 
 static int static_address(struct ip4_addr *ip, struct ip4_addr *mask, struct ip4_addr *gw)
 {
-#ifdef SMBD_PS2_IP
-	dotted(SMBD_PS2_IP, ip);
-	dotted(SMBD_PS2_NETMASK, mask);
-	dotted(SMBD_PS2_GW, gw);
+	if (net_ip[0] == 0)
+		return 0;
+	dotted(net_ip, ip);
+	dotted(net_mask, mask);
+	dotted(net_gw, gw);
 	return 1;
-#else
-	(void)ip;
-	(void)mask;
-	(void)gw;
-	return 0;
-#endif
 }
 #endif
 
@@ -195,7 +329,7 @@ static void add_shares(void)
 
 int ps2ip_set_safe_mtu(const char *ifname); /* in our libps2ip (src/ps2ip_mtu.c) */
 
-int ps2_init(void)
+int ps2_init(const char *self)
 {
 #ifndef SMBD_PS2_IOP_STACK
 	struct ip4_addr ip, mask, gw;
@@ -253,19 +387,19 @@ int ps2_init(void)
 		}
 	}
 #endif
+	/* the address and the login (USB drives and the hard drive are there now) */
+	config_load(self);
 #ifdef SMBD_PS2_IOP_STACK
 	/* lwIP on the IOP: its address as ps2ip-nm.irx's arguments (none: DHCP below), then the RPC server */
 	{
-#ifdef SMBD_PS2_IP
-		static const char nm_args[] = SMBD_PS2_IP "\0" SMBD_PS2_NETMASK "\0" SMBD_PS2_GW;
-		fixed = 1;
-#else
-		static const char nm_args[] = "0.0.0.0\0" "255.255.255.0\0" "0.0.0.0";
-		fixed = 0;
-#endif
-		int ret = -1;
+		char nm_args[48];
+		int nm_len, ret = -1;
 
-		if (SifExecModuleBuffer(PS2IP_NM_irx, size_PS2IP_NM_irx, sizeof(nm_args), nm_args, &ret) < 0 || ret < 0 ||
+		fixed = net_ip[0] != 0;
+		nm_len = snprintf(nm_args, sizeof(nm_args), "%s", fixed ? net_ip : "0.0.0.0") + 1;
+		nm_len += snprintf(nm_args + nm_len, sizeof(nm_args) - nm_len, "%s", fixed ? net_mask : "255.255.255.0") + 1;
+		nm_len += snprintf(nm_args + nm_len, sizeof(nm_args) - nm_len, "%s", fixed ? net_gw : "0.0.0.0") + 1;
+		if (SifExecModuleBuffer(PS2IP_NM_irx, size_PS2IP_NM_irx, nm_len, nm_args, &ret) < 0 || ret < 0 ||
 		    SifExecModuleBuffer(PS2IPS_irx, size_PS2IPS_irx, 0, NULL, &ret) < 0 || ret < 0 || ps2ip_init() < 0) {
 			say("%s\n", "lwIP on the IOP did not start");
 			return -1;
@@ -326,7 +460,13 @@ int ps2_init(void)
 			snprintf(line, sizeof(line), "MTU %d (TCP MSS %d)", mtu, mtu - 40);
 			say("%s\n", line);
 		}
-		say("%s\n", "login " SMBD_USER " / " SMBD_PASSWORD);
+		{
+			char login[160];
+
+			snprintf(login, sizeof(login), "login %s / %s", smbd_user,
+			         config_password ? "(the password in " CONFIG_NAME ")" : smbd_password);
+			say("%s\n", login);
+		}
 	}
 #ifdef SMBD_PS2_SELFTEST
 	{

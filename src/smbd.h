@@ -15,6 +15,8 @@
 #define SMBD_USER     "ps5"
 #define SMBD_PASSWORD "ps5"
 #endif
+/* the login (main.c): SMBD_USER and SMBD_PASSWORD, or on a PS2 USERNAME and PASSWORD in ps2-smbd.cfg (ps2.c) */
+extern char smbd_user[64], smbd_password[64];
 
 /* The shares (shares.c): name, folder. data and mnt come first; after them each drive under mnt that is
    mounted, added when first seen and kept (an index stays valid), so check share_available(). IPC$ is
@@ -83,5 +85,5 @@ void smbd_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 
 #ifdef _EE
 /* The PS2 (ps2.c): IOP modules, memory cards and the network up; < 0 if there is no network. */
-int ps2_init(void);
+int ps2_init(const char *self); /* self: the ELF's path (argv[0]): ps2-smbd.cfg is read from its folder */
 #endif

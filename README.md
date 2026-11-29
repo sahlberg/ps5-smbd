@@ -1,19 +1,20 @@
-> **PS2: set the console's IP address when you build `ps2-smbd.elf`.** The address is compiled into the
-> ELF; there is no setting on the PS2. Give the address, the gateway and, if it is not 255.255.255.0, the
-> netmask:
+> **PS2: put a `ps2-smbd.cfg` next to `ps2-smbd.elf`** (in the same folder, on the USB drive, memory card or
+> hard drive it is started from) to set the console's address and the login:
 >
 > ```
-> make ps2 PS2_IP=192.168.1.50 PS2_GW=192.168.1.1 PS2_NETMASK=255.255.255.0
+> # ps2-smbd.cfg
+> IP = 192.168.1.50          # or: IP = dhcp
+> NETMASK = 255.255.255.0
+> GW = 192.168.1.1
+> USERNAME = ps2
+> PASSWORD = ps2
 > ```
 >
-> or, without the PS2 toolchain installed, in the ps2dev container (`DOCKER=podman` for podman):
->
-> ```
-> make ps2-docker PS2_IP=192.168.1.50 PS2_GW=192.168.1.1
-> ```
->
-> Built without `PS2_IP` (as the GitHub Actions artifact is), the PS2 asks for an address by DHCP instead.
-> The address it uses is shown on the screen at start.
+> Lines of `KEY = value`, `#` for comments; a setting left out keeps the built-in value. Without the file
+> (or without `IP`), the address is the one compiled in with `make ps2 PS2_IP=192.168.1.50 PS2_GW=192.168.1.1
+> [PS2_NETMASK=...]` (`make ps2-docker ...` in the ps2dev container), and without that the PS2 asks for one by
+> DHCP, as the GitHub Actions artifact does; the login is `ps2` / `ps2`. The screen shows at start which file
+> was read, any line it did not understand, the address and the login (a password from the file is not shown).
 
 The [ps2 fork](https://github.com/sahlberg/ps5-smbd/tree/ps2) contains a port to the PS2 EE.
 The [ps3 fork](https://github.com/sahlberg/ps5-smbd/tree/ps3) contains a port to the PS3.
