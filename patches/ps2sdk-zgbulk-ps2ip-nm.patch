@@ -26,6 +26,7 @@ Its window is at most 10 segments, what SMAP's 16 KiB receive buffer holds: a cl
 and SMAP wrote newer frames over ones whose headers had been read and not yet their data (the file got data from
 15768 bytes on at a buffer's start). After a frame's data is taken its sequence number is read again; changed,
 the receive fails rather than the file be written wrong.
+BULK_PROF also times the bulk receive (frames' headers, their data, the sink, ACKs, sleeping).
 
 diff -ruN a/iop/tcpip/tcpip/Makefile b/iop/tcpip/tcpip/Makefile
 --- a/iop/tcpip/tcpip/Makefile
@@ -110,7 +111,7 @@ diff -ruN a/iop/tcpip/tcpip-netman/src/ps2ip.c b/iop/tcpip/tcpip-netman/src/ps2i
  #include "lwip/prot/dhcp.h"
  #include "lwip/netif.h"
  #include "lwip/dhcp.h"
-@@ -262,8 +265,1274 @@
+@@ -262,8 +265,1302 @@
  	pbuf_free(packet);
  }
  
@@ -212,6 +213,9 @@ diff -ruN a/iop/tcpip/tcpip-netman/src/ps2ip.c b/iop/tcpip/tcpip-netman/src/ps2i
 +	u32 passes, smap_waits, t_smap_wait;
 +	u32 presummed;	/* segments whose data's sum the source had (its table) */
 +	u32 t_pass, t_rel, t_ready;	/* all passes whole; the source's release(); BulkDataReady() */
++	/* the bulk receive's time (BULK_PROF): taking the next frame's headers (empty looks included), its data, the
++	   sink's room and the window, freeing frames, ACKs, sleeping with nothing there; the loop whole; frames, looks */
++	u32 r_next, r_read, r_sink, r_done, r_ack, r_idle, r_loop, r_frames, r_looks;
 +} BulkStats;
 +
 +/* a hardware timer at the IOP's clock, read in one register access (GetSystemTime() takes some 20 us): shared
@@ -951,8 +955,11 @@ diff -ruN a/iop/tcpip/tcpip-netman/src/ps2ip.c b/iop/tcpip/tcpip-netman/src/ps2i
 +	*(u16 *)(void *)(tcp + 10) = (u16)b;
 +	*(u16 *)(void *)(tcp + 14) = (u16)c;
 +	*(u16 *)(void *)(tcp + 16) = (u16)~BulkFold(RecvAckSum + a + b + c);
++	u32 ta = BulkClock();
++
 +	for (tries = 0; tries < 500 && (r = SmapTxDirect(frames, lens, 1)) == 0; tries++)
 +		DelayThread(20);
++	BulkProf(r_ack, ta);
 +	if (r != 1)
 +		RecvStats.ackfail++;
 +	RecvStats.acks++;
@@ -1038,11 +1045,12 @@ diff -ruN a/iop/tcpip/tcpip-netman/src/ps2ip.c b/iop/tcpip/tcpip-netman/src/ps2i
 +	struct lwip_sock *sock;
 +	struct tcp_pcb *pcb;
 +	u32 hdr[16], nxt, end, edge, seq_out, last_progress, segs = 0, start, last_seq = 0, last_plen = 0, why = 0, high;
-+	u32 idle = 0;
++	u32 idle = 0, r_last = 0;
 +	u8 remote[4], local[4];
 +	u16 lport, rport;
 +	int result = -1, pass = 0, spins = 0, progressed = 0;
 +
++	BulkTimerInit();
 +	SmapDirectBegin();
 +	LOCK_TCPIP_CORE();
 +	sock = lwip_socket_dbg_get_socket(s);
@@ -1092,7 +1100,14 @@ diff -ruN a/iop/tcpip/tcpip-netman/src/ps2ip.c b/iop/tcpip/tcpip-netman/src/ps2i
 +		u32 hlen, tot, seq, plen, h, take, k, w;
 +		int n, flags, ack_now = 0;
 +
++		u32 tl = BulkClock(), tq;
++
++		if (r_last != 0)
++			BulkStats.r_loop += (tl - r_last) >> 4;
++		r_last = tl;
 +		n = SmapRxDirectNext(hdr);
++		BulkProf(r_next, tl);
++		BulkStats.r_looks++;
 +		if (n <= 0) {
 +			/* nothing now: room freed meanwhile (the writer) reopens a window that had closed, or nearly */
 +			w = RecvWindow(sink, nxt, end);
@@ -1122,10 +1137,13 @@ diff -ruN a/iop/tcpip/tcpip-netman/src/ps2ip.c b/iop/tcpip/tcpip-netman/src/ps2i
 +					break;	/* the client went silent */
 +				}
 +			}
++			tq = BulkClock();
 +			DelayThread(RECV_IDLE_US);
++			BulkProf(r_idle, tq);
 +			continue;
 +		}
 +		idle = 0;
++		BulkStats.r_frames++;
 +		/* the connection's TCP over IPv4 without options or fragments; anything else is lwIP's */
 +		if (n < 14 + 20 + 20 || be16_at(f + 12) != 0x0800 || ip[0] != 0x45 || ip[9] != 6 ||
 +		    (be16_at(ip + 6) & 0x3fff) != 0 || memcmp(ip + 12, remote, 4) != 0 || memcmp(ip + 16, local, 4) != 0 ||
@@ -1206,11 +1224,16 @@ diff -ruN a/iop/tcpip/tcpip-netman/src/ps2ip.c b/iop/tcpip/tcpip-netman/src/ps2i
 +		}
 +		for (k = 0; k < take;) {
 +			u32 avail = 0, c;
-+			u8 *p = sink->room(sink->ctx, (h + k) & 3, &avail);
++			u8 *p;
++
++			tq = BulkClock();
++			p = sink->room(sink->ctx, (h + k) & 3, &avail);
++			BulkProf(r_sink, tq);
 +
 +			if (p == NULL || avail == 0)
 +				break;	/* no room (cannot be: the window is the room) */
 +			c = LWIP_MIN(avail, take - k);
++			tq = BulkClock();
 +			if (((u32)p & 3) == ((h + k) & 3)) {
 +				SmapRxDirectRead(h + k, p, c);	/* lined up: by DMA straight there */
 +			} else {
@@ -1218,7 +1241,10 @@ diff -ruN a/iop/tcpip/tcpip-netman/src/ps2ip.c b/iop/tcpip/tcpip-netman/src/ps2i
 +				RecvCopy(p, RecvBounce + ((h + k) & 3), c);
 +				RecvStats.bounced++;
 +			}
++			BulkProf(r_read, tq);
++			tq = BulkClock();
 +			sink->took(sink->ctx, c);
++			BulkProf(r_sink, tq);
 +			k += c;
 +		}
 +		/* the frame still the one whose headers were read (its sequence number again): else SMAP had written a
@@ -1244,7 +1270,9 @@ diff -ruN a/iop/tcpip/tcpip-netman/src/ps2ip.c b/iop/tcpip/tcpip-netman/src/ps2i
 +		} else if (k < plen) {
 +			pass = 1;	/* the rest of the segment is the next PDU's: lwIP's (it drops what is before nxt) */
 +		} else {
++			tq = BulkClock();
 +			SmapRxDirectDone();
++			BulkProf(r_done, tq);
 +		}
 +		segs++;
 +		RecvStats.segs++;
@@ -1333,7 +1361,7 @@ diff -ruN a/iop/tcpip/tcpip-netman/src/ps2ip.c b/iop/tcpip/tcpip-netman/src/ps2i
 +		return;
 +	}
 +	LOCK_TCPIP_CORE();
-+	memset(out, 0, 45 * sizeof(u32));
++	memset(out, 0, 54 * sizeof(u32));
 +	out[0] = BulkStats.pure_acks;
 +	out[1] = BulkStats.eaten;
 +	out[2] = BulkStats.acked;
@@ -1375,6 +1403,7 @@ diff -ruN a/iop/tcpip/tcpip-netman/src/ps2ip.c b/iop/tcpip/tcpip-netman/src/ps2i
 +	out[41] = RecvStats.idle_acks;
 +	out[42] = RecvStats.overrun;
 +	out[43] = SmapRxProbe(&out[44]);
++	memcpy(out + 45, &BulkStats.r_next, 9 * sizeof(u32));
 +	UNLOCK_TCPIP_CORE();
 +}
 +

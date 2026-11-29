@@ -27,6 +27,7 @@
 #include <loadfile.h>
 #include <sbv_patches.h>
 #include <sifrpc.h>
+#include <sifcmd.h>
 #include <libmc.h>
 #ifdef SMBD_PS2_IOP_STACK
 /* lwIP on the IOP (make ps2 PS2_IOPSTACK=1): the sockets are RPCs to ps2ips.irx, which runs ps2ip-nm.irx's
@@ -1228,6 +1229,129 @@ int ps2_ftruncate(int fd, uint64_t size)
 #define OFFLOAD_OP_BULK 5
 int ps2ip_offload(int op, int iop_socket, void *arg, int arglen);
 
+/* ---- WRITE buffers' data moved into line for the IOP (ps2ips' OFFLOAD_OP_EE_SHIFT): a TCP payload lies at 2 mod 4
+   in its frame, and the IOP's DMA from the network adapter leaves the data 1-3 bytes later than the hard drive's
+   DMA wants it. The IOP sends a buffer here as a SIF command's extra data (into a slot), a thread moves it (the
+   EE is idle during an upload; the IOP took a third of its time for this) and sends it back the same way. ---- */
+#define EE_SHIFT_CMD 0x80000017 /* ps2ip_rpc.h's OFFLOAD_EE_SHIFT_CMD, _DONE */
+#define EE_SHIFT_DONE 0x80000018
+#define EE_SHIFT_SLOT (32 * 1024 + 128)
+extern void *_gp;
+
+struct ee_shift_pkt {
+	SifCmdHeader_t hdr;
+	uint32_t seq, iop_addr, off, shift, len, slot, pad[2];
+} __attribute__((aligned(16)));
+
+#define EE_SHIFT_SLOTS 8 /* one a ring buffer of the IOP's (its RING_BUFS) */
+#define EE_SHIFT_Q 16
+static unsigned char ee_shift_slots[EE_SHIFT_SLOTS][EE_SHIFT_SLOT] __attribute__((aligned(64)));
+static unsigned char ee_shift_stack[8 * 1024] __attribute__((aligned(16)));
+static struct ee_shift_pkt ee_shift_reply[EE_SHIFT_SLOTS] __attribute__((aligned(64))); /* (DMA'd later) */
+static struct {
+	uint32_t seq, iop_addr, off, shift, len, slot;
+} ee_shift_q[EE_SHIFT_Q];
+static volatile unsigned int ee_shift_head, ee_shift_tail;
+static int ee_shift_sema = -1;
+static volatile uint32_t ee_shift_done_count, ee_shift_retries, ee_shift_dropped;
+
+/* the IOP's command (in the SIF interrupt): queued for the thread */
+static void ee_shift_cmd(void *data, void *harg)
+{
+	const struct ee_shift_pkt *p = (const struct ee_shift_pkt *)data;
+	unsigned int h = ee_shift_head;
+
+	(void)harg;
+	if (h - ee_shift_tail < EE_SHIFT_Q && p->slot < EE_SHIFT_SLOTS) {
+		ee_shift_q[h % EE_SHIFT_Q].seq = p->seq;
+		ee_shift_q[h % EE_SHIFT_Q].iop_addr = p->iop_addr;
+		ee_shift_q[h % EE_SHIFT_Q].off = p->off;
+		ee_shift_q[h % EE_SHIFT_Q].shift = p->shift;
+		ee_shift_q[h % EE_SHIFT_Q].len = p->len;
+		ee_shift_q[h % EE_SHIFT_Q].slot = p->slot;
+		ee_shift_head = h + 1;
+		iSignalSema(ee_shift_sema);
+	} else {
+		ee_shift_dropped++; /* (the IOP waits a second, then moves it itself) */
+	}
+}
+
+static int ee_shift_prio = 100;
+
+static void ee_shift_thread(void *arg)
+{
+	(void)arg;
+	for (;;) {
+		WaitSema(ee_shift_sema);
+		while (ee_shift_tail != ee_shift_head) {
+			unsigned int t = ee_shift_tail % EE_SHIFT_Q;
+			struct ee_shift_pkt *reply = &ee_shift_reply[ee_shift_q[t].slot];
+			unsigned char *slot = ee_shift_slots[ee_shift_q[t].slot];
+			uint32_t off = ee_shift_q[t].off, len = ee_shift_q[t].len, shift = ee_shift_q[t].shift;
+			uint32_t in = (off + shift + len + 15) & ~15u, out = (off + len + 15) & ~15u;
+
+			if (in > EE_SHIFT_SLOT)
+				in = EE_SHIFT_SLOT;
+			/* the DMA wrote memory past the cache: what the cache holds of the slot is old */
+			InvalidDCache(slot, slot + ((in + 63) & ~63u) - 1);
+			memmove(slot + off, slot + off + shift, len);
+			SyncDCache(slot, slot + ((out + 63) & ~63u) - 1);
+			reply->seq = ee_shift_q[t].seq;
+			reply->slot = ee_shift_q[t].slot;
+			while (sceSifSendCmd(EE_SHIFT_DONE, reply, sizeof(*reply), slot,
+			                     (void *)(uintptr_t)ee_shift_q[t].iop_addr, (int)out) == 0) {
+				ee_shift_retries++;
+				RotateThreadReadyQueue(ee_shift_prio); /* (the SIF DMA queue full: the others first) */
+			}
+			ee_shift_tail++;
+			ee_shift_done_count++;
+		}
+	}
+}
+
+/* the thread and the command handler, then the IOP told where the slots are */
+static void ee_shift_start(int s)
+{
+	static int started;
+	uint32_t a[2 + EE_SHIFT_SLOTS];
+	int i;
+
+	if (!started) {
+		ee_sema_t sema;
+		ee_thread_t th;
+		int tid;
+
+		memset(&sema, 0, sizeof(sema));
+		sema.init_count = 0;
+		sema.max_count = EE_SHIFT_Q;
+		if ((ee_shift_sema = CreateSema(&sema)) < 0)
+			return;
+		memset(&th, 0, sizeof(th));
+		th.func = (void *)ee_shift_thread;
+		th.stack = ee_shift_stack;
+		th.stack_size = sizeof(ee_shift_stack);
+		th.gp_reg = &_gp;
+		/* just below the server's thread: it runs while the server waits on the IOP (mostly), and a SIF queue
+		   kept full cannot starve the server (whose RPCs the IOP's WRITE replies wait on) */
+		{
+			ee_thread_status_t me;
+
+			if (ReferThreadStatus(GetThreadId(), &me) >= 0 && me.current_priority < 120)
+				ee_shift_prio = me.current_priority + 1;
+		}
+		th.initial_priority = ee_shift_prio;
+		if ((tid = CreateThread(&th)) < 0 || StartThread(tid, NULL) < 0)
+			return;
+		sceSifAddCmdHandler(EE_SHIFT_CMD, ee_shift_cmd, NULL);
+		started = 1;
+	}
+	a[0] = EE_SHIFT_SLOT;
+	a[1] = EE_SHIFT_SLOTS;
+	for (i = 0; i < EE_SHIFT_SLOTS; i++)
+		a[2 + i] = (uint32_t)(uintptr_t)ee_shift_slots[i] & 0x1fffffffu;
+	ps2ip_offload(11 /* OFFLOAD_OP_EE_SHIFT */, s, a, sizeof(a));
+}
+
 void ps2_offload_connection(int fd)
 {
 	int s = ps2sdk_get_iop_fd(fd);
@@ -1237,6 +1361,7 @@ void ps2_offload_connection(int fd)
 		smbd_log("offload: not for socket %d", fd);
 		return;
 	}
+	ee_shift_start(s);
 	/* a bulk send that failed since the last connection (ps2ip-nm keeps its record) */
 	if (ps2ip_offload(OFFLOAD_OP_BULK, s, f, sizeof(f)) == 0 && f[0] != 0)
 		smbd_log("offload: a bulk send failed (%lu): start %08lx acknowledged %08lx next %08lx sent %08lx end "
@@ -1795,7 +1920,7 @@ int ps2_offload_setsize(int sock, const uint8_t file_id[16], uint64_t size)
 void ps2_offload_unregister(int sock, const uint8_t file_id[16])
 {
 	uint8_t arg[16];
-	uint32_t st[25] = { 0 }, b[45] = { 0 }; /* ps2ips' offload_stats; ps2ip-nm's bulk counters, the SMAP driver's timing */
+	uint32_t st[28] = { 0 }, b[54] = { 0 }; /* ps2ips' offload_stats; ps2ip-nm's bulk counters, the SMAP driver's timing */
 	int s = ps2sdk_get_iop_fd(sock);
 
 	if (sums_open_files > 0)
@@ -1849,14 +1974,26 @@ void ps2_offload_unregister(int sock, const uint8_t file_id[16])
 		         "2 mod 4: %s (read %08lx)",
 		         (unsigned long)b[42], b[43] == 1 ? "taken (a payload can go lined up)" : b[43] == 2 ? "by words only" :
 		                               b[43] == 3 ? "neither" : "not tried", (unsigned long)b[44]);
+	if (smbd_trace && b[52] != 0 && b[51] != 0)
+		smbd_log("bulk receive time, ms: frames' headers %lu, their data %lu, the sink and window %lu, freeing them %lu, "
+		         "ACKs %lu, sleeping with nothing there %lu; the loop whole %lu; %lu frames in %lu looks",
+		         (unsigned long)(b[45] / 2304), (unsigned long)(b[46] / 2304), (unsigned long)(b[47] / 2304),
+		         (unsigned long)(b[48] / 2304), (unsigned long)(b[49] / 2304), (unsigned long)(b[50] / 2304),
+		         (unsigned long)(b[51] / 2304), (unsigned long)b[52], (unsigned long)b[53]);
 	if (smbd_trace && st[15] != 0)
 		smbd_log("written past FatFs: %lu buffers in %lu ATA commands; ms starting them %lu, moving data %lu, waiting "
 		         "for their end %lu; %lu steps, %lu with nothing ready",
 		         (unsigned long)st[15], (unsigned long)st[16], (unsigned long)st[17] / 1000, (unsigned long)st[18] / 1000,
 		         (unsigned long)st[19] / 1000, (unsigned long)st[20], (unsigned long)st[21]);
 	if (smbd_trace && st[11] != 0)
-		smbd_log("writer: ms moving data back into line %lu, growing the allocation %lu (%lu times)",
-		         (unsigned long)st[22] / 1000, (unsigned long)st[23] / 1000, (unsigned long)st[24]);
+		smbd_log("writer: ms moving data back into line %lu, growing the allocation %lu (%lu times); the EE moved %lu "
+		         "buffers (%lu ms there and back, %lu without an answer)",
+		         (unsigned long)st[22] / 1000, (unsigned long)st[23] / 1000, (unsigned long)st[24],
+		         (unsigned long)st[25], (unsigned long)st[26] / 1000, (unsigned long)st[27]);
+	if (smbd_trace && st[25] != 0)
+		smbd_log("EE moving WRITE data into line: %lu sent back, %lu retries (SIF queue full), %lu requests dropped, "
+		         "priority %d", (unsigned long)ee_shift_done_count, (unsigned long)ee_shift_retries,
+		         (unsigned long)ee_shift_dropped, ee_shift_prio);
 	if (smbd_trace)
 		smbd_log("IOP memory: largest free block %lu KiB, %lu KiB free in all", (unsigned long)st[9] / 1024,
 		         (unsigned long)st[10] / 1024);

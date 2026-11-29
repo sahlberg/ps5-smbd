@@ -34,12 +34,16 @@ A writable file on the hard drive is written past FatFs by the writer thread: it
 ahead through our bdmfs_fatfs (EXTEND), its sectors written with atad's non-blocking commands, partial sectors
 read first; its size as written kept here (OFFLOAD_OP_FILESIZE, OFFLOAD_OP_SETSIZE for the EE) and FatFs' cut
 down to it when the file is let go. More than FRAGS_MAX fragments: by FatFs as before.
+A WRITE buffer's data, 1-3 bytes later than the drive's DMA wants it (a TCP payload lies at 2 mod 4 in its
+frame), is moved into line by the EE (OFFLOAD_OP_EE_SHIFT): sent to the EE's slot for that buffer as the extra
+data of a SIF command as soon as the buffer is full, back the same way before the writer gets to it. A write
+past the end zeroes the gap first (the clusters allocated ahead hold old data).
 Applies after the other ps2sdk-ps2ips-* patches.
 
 diff -ruN a/common/include/ps2ip_rpc.h b/common/include/ps2ip_rpc.h
 --- a/common/include/ps2ip_rpc.h
 +++ b/common/include/ps2ip_rpc.h
-@@ -46,6 +46,97 @@
+@@ -46,6 +46,106 @@
      PS2IPS_ID_COUNT
  };
  
@@ -59,6 +63,12 @@ diff -ruN a/common/include/ps2ip_rpc.h b/common/include/ps2ip_rpc.h
 +					   written, an s64 (FatFs' is larger meanwhile); -1: not such a file */
 +#define OFFLOAD_OP_SETSIZE	10	/* such a file made this long (SET_INFO's end of file): arg is its FileId and a u64;
 +					   -1: not such a file (the EE truncates it), -2: it failed */
++#define OFFLOAD_OP_EE_SHIFT	11	/* the EE moves WRITE buffers' data into line for the IOP: arg is u32s, its slots'
++					   size, their count (one a ring buffer) and their (physical) addresses; the IOP sends
++					   a buffer to its slot as the extra data of SIF command OFFLOAD_EE_SHIFT_CMD, the EE
++					   sends it back with OFFLOAD_EE_SHIFT_DONE */
++#define OFFLOAD_EE_SHIFT_CMD	0x80000017
++#define OFFLOAD_EE_SHIFT_DONE	0x80000018
 +#define OFFLOAD_OP_RELEASE	8	/* before the EE runs another program: the read-ahead ring and the other buffers
 +					   freed (the IOP's loader needs the memory), files read ahead no more; arg becomes
 +					   u32[4]: the largest free block and the free memory in all, before and after */
@@ -132,6 +142,9 @@ diff -ruN a/common/include/ps2ip_rpc.h b/common/include/ps2ip_rpc.h
 +    u32 wr_shift_us;    /* us moving buffers' data back into line, */
 +    u32 wr_grow_us;     /* us growing the allocation (bdmfs' EXTEND, the fragment list), */
 +    u32 wr_grows;       /* times */
++    u32 ee_shifts;      /* buffers the EE moved into line, */
++    u32 ee_shift_us;    /* us they took there and back, */
++    u32 ee_shift_timeouts; /* times it did not answer (then the IOP moves them) */
 +} offload_stats;
 +
  typedef struct
@@ -291,7 +304,16 @@ diff -ruN a/iop/tcpip/tcpips/src/imports.lst b/iop/tcpip/tcpips/src/imports.lst
  thbase_IMPORTS_end
  
  stdio_IMPORTS_start
-@@ -50,6 +53,12 @@
+@@ -25,6 +28,8 @@
+ I_sceSifRegisterRpc
+ I_sceSifRpcLoop
+ I_sceSifGetOtherData
++I_sceSifAddCmdHandler
++I_sceSifSendCmd
+ sifcmd_IMPORTS_end
+ 
+ sifman_IMPORTS_start
+@@ -50,6 +55,12 @@
  I_lwip_select
  I_lwip_ioctl
  I_ps2ip_getconfig
@@ -304,7 +326,7 @@ diff -ruN a/iop/tcpip/tcpips/src/imports.lst b/iop/tcpip/tcpips/src/imports.lst
  I_ps2ip_setconfig
  #ifdef PS2IP_DNS
  I_lwip_gethostbyname
-@@ -57,3 +66,32 @@
+@@ -57,3 +68,32 @@
  I_dns_getserver
  #endif
  ps2ip_IMPORTS_end
@@ -393,7 +415,7 @@ diff -ruN a/iop/tcpip/tcpips/src/irx_imports.h b/iop/tcpip/tcpips/src/irx_import
 diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 --- a/iop/tcpip/tcpips/src/offload.c
 +++ b/iop/tcpip/tcpips/src/offload.c
-@@ -0,0 +1,2767 @@
+@@ -0,0 +1,2899 @@
 +/*
 + * ps2-smbd's SMB2 offload (not in ps2sdk). For a socket the EE has enabled, ps2ips reads the TCP stream
 + * itself and splits it into SMB2 PDUs (a 4-byte length, the 64-byte header, the command's fixed part).
@@ -419,6 +441,7 @@ diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 +#include <intrman.h>
 +#include <loadcore.h>
 +#include <sifman.h>
++#include <sifcmd.h>
 +#include <ps2ip.h>
 +#include <ps2ip_rpc.h>
 +#include "iomanx_min.h"
@@ -1264,6 +1287,7 @@ diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 +	u32 lead, shift, len;
 +	s64 off;
 +	struct off_file *file;
++	u32 ee_seq;	/* its data on its way back from the EE, moved (ee_shift_start()), or 0 */
 +} WrJob[RING_BUFS];
 +
 +/* n bytes from src to dst a few bytes before it (overlapping): words stored aligned, loaded as they lie */
@@ -1347,6 +1371,7 @@ diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 +#define BDMFS_IOCTL_TRUNCATE	0x0102
 +#define BDMFS_IOCTL_SYNC	0x0103
 +static u8 WrBounce[512] __attribute__((aligned(64)));	/* a sector partly written: read, changed, written */
++static u8 WrZeros[4096] __attribute__((aligned(64)));	/* a gap a write leaves past the end, zeroed */
 +
 +/* nsec sectors of f from offset off (a sector boundary) to the drive from buf (dir 1), or into buf (dir 0):
 +   0, or -1 */
@@ -1416,6 +1441,33 @@ diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 +	return 0;
 +}
 +
++/* f's bytes from..to zeroed on the drive (a write past the end leaves a gap that reads as zeros: the clusters
++   allocated ahead hold whatever was there): 0, or -1. The sector holding to is the write's own (read by it). */
++static int wd_zero(struct off_file *f, s64 from, s64 to)
++{
++	u32 keep, n;
++
++	if (from & 511) {
++		keep = (u32)from & 511;
++		n = (u32)MIN((s64)(512 - keep), to - from);
++		if (wd_io(f, from - keep, WrBounce, 1, 0) < 0)
++			return -1;
++		memset(WrBounce + keep, 0, n);
++		if (wd_io(f, from - keep, WrBounce, 1, 1) < 0)
++			return -1;
++		from += n;
++	}
++	while (from + 512 <= to) {
++		n = (u32)MIN((to - from) >> 9, (s64)(sizeof(WrZeros) / 512));
++		if (wd_io(f, from, WrZeros, n, 1) < 0)
++			return -1;
++		from += (s64)n * 512;
++	}
++	if (from < to && wd_io(f, from, WrZeros, 1, 1) < 0)	/* (the rest of it the write's, or past the end) */
++		return -1;
++	return 0;
++}
++
 +/* len bytes at data to f's offset off, straight to its sectors: 0, or -1 (nothing changed that FatFs writing it
 +   again would not put right) */
 +static int wd_write(struct off_file *f, s64 off, u8 *data, u32 len)
@@ -1425,6 +1477,11 @@ diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 +
 +	if ((end > f->walloc || f->wnfrags == 0) && wd_grow(f, end > f->walloc ? end : f->walloc) < 0)
 +		return -1;
++	if (off > f->wsize) {
++		if (wd_zero(f, f->wsize, off) < 0)
++			return -1;
++		f->wsize = off;
++	}
 +	if (head != 0) {
 +		/* a first sector only partly written: read, the data put in, written */
 +		n = MIN(len, 512 - head);
@@ -1473,6 +1530,80 @@ diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 +	f->wgrown = f->wwrote = 0;
 +}
 +
++/* ---- a WRITE buffer's data moved into line by the EE (OFFLOAD_OP_EE_SHIFT): a TCP payload lies at 2 mod 4 in
++   its frame and SMAP's read pointer goes by words, so the bulk receive's DMA leaves the data 1-3 bytes later
++   than the drive's DMA wants it. Moving it on the IOP took a third of its time while uploading; the EE, idle
++   then, does it: the buffer goes to its slot as a SIF command's extra data, comes back the same way. The IOP
++   only sets up the DMAs and sleeps meanwhile. ---- */
++struct ee_shift_pkt {
++	SifCmdHeader_t hdr;
++	u32 seq, iop_addr, off, shift, len, slot, pad[2];	/* data at slot + off + shift, to slot + off */
++} __attribute__((aligned(16)));
++
++/* the EE's slot of a ring buffer is the buffer's index: each queued buffer goes to the EE as soon as it is full
++   (ee_shift_start(), from wr_queue()), and is back, mostly, by the time the writer comes to it (ee_shift_wait()):
++   a round trip is some 3.6 ms, and waiting for it with each buffer held the writer up */
++static struct {
++	int ready, nslots;
++	u32 slots[RING_BUFS], slot_size, seq;
++	volatile u32 done[RING_BUFS];	/* the seq the EE last sent back, a slot */
++	u32 count, us, timeouts;
++} EeShift;
++static struct ee_shift_pkt EeShiftPkt[RING_BUFS] __attribute__((aligned(64)));	/* (DMA'd as they are, later) */
++
++static void ee_shift_done(void *data, void *harg)
++{
++	const struct ee_shift_pkt *p = (const struct ee_shift_pkt *)data;
++
++	(void)harg;
++	if (p->slot < RING_BUFS)
++		EeShift.done[p->slot] = p->seq;	/* (its data has come before the command) */
++}
++
++/* ring buffer buf's len bytes at its data + lead + shift sent to the EE to be moved to data + lead: their seq, or 0
++   (the writer moves them itself) */
++static u32 ee_shift_start(int buf, u32 lead, u32 shift, u32 len)
++{
++	u32 off = lead & 3, size = (off + shift + len + 15) & ~15u;
++	struct ee_shift_pkt *p = &EeShiftPkt[buf];
++
++	if (!EeShift.ready || buf >= EeShift.nslots || size > EeShift.slot_size)
++		return 0;
++	p->seq = ++EeShift.seq;
++	if (p->seq == 0)
++		p->seq = ++EeShift.seq;
++	p->iop_addr = (u32)Ring[buf].data + (lead & ~3u);
++	p->off = off;
++	p->shift = shift;
++	p->len = len;
++	p->slot = (u32)buf;
++	if (sceSifSendCmd(OFFLOAD_EE_SHIFT_CMD, p, sizeof(*p), (void *)p->iop_addr, (void *)EeShift.slots[buf], (int)size) == 0)
++		return 0;
++	return p->seq;
++}
++
++/* ring buffer buf's data back from the EE, moved (seq ee_shift_start()'s): 0, or -1 (no answer for a second: the
++   writer moves the data itself, from now on) */
++static int ee_shift_wait(int buf, u32 seq)
++{
++	iop_sys_clock_t t0, t1;
++	int w;
++
++	GetSystemTime(&t0);
++	for (w = 0; EeShift.done[buf] != seq; w++) {
++		if (w >= 3000 || !EeShift.ready) {
++			EeShift.ready = 0;
++			EeShift.timeouts++;
++			return -1;
++		}
++		DelayThread(100);
++	}
++	GetSystemTime(&t1);
++	EeShift.count++;
++	EeShift.us += bench_us(&t0, &t1);
++	return 0;
++}
++
 +static void WriterThread(void *arg)
 +{
 +	iop_sys_clock_t t0, t1;
@@ -1495,7 +1626,8 @@ diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 +			if (WrJob[k].shift) {
 +				iop_sys_clock_t c1;
 +
-+				shift_down(data, data + WrJob[k].shift, WrJob[k].len);
++				if (WrJob[k].ee_seq == 0 || ee_shift_wait(WrJob[k].buf, WrJob[k].ee_seq) < 0)
++					shift_down(data, data + WrJob[k].shift, WrJob[k].len);
 +				GetSystemTime(&c1);
 +				WrStats.shift_us += bench_us(&t0, &c1);
 +			}
@@ -1579,6 +1711,7 @@ diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 +	int k = WrTail % RING_BUFS, intr;
 +
 +	WrJob[k].file = f;
++	WrJob[k].ee_seq = shift ? ee_shift_start(buf, lead, shift, len) : 0;
 +	WrJob[k].buf = buf;
 +	WrJob[k].fd = fd;
 +	WrJob[k].off = off;
@@ -3064,6 +3197,23 @@ diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 +		memcpy(pkt->arg, &Bench, sizeof(Bench));
 +		result = 0;
 +		break;
++	case OFFLOAD_OP_EE_SHIFT: {
++		const u32 *a = (const u32 *)pkt->arg;
++		static int handler_added;
++
++		if (!handler_added) {
++			sceSifAddCmdHandler(OFFLOAD_EE_SHIFT_DONE, ee_shift_done, NULL);
++			handler_added = 1;
++		}
++		/* arg: the slots' size, their count, their addresses */
++		EeShift.slot_size = a[0];
++		EeShift.nslots = (int)MIN(a[1], (u32)RING_BUFS);
++		for (i = 0; i < EeShift.nslots; i++)
++			EeShift.slots[i] = a[2 + i];
++		EeShift.ready = EeShift.nslots > 0 && a[0] >= RING_BUF_SIZE + 16;
++		result = 0;
++		break;
++	}
 +	case OFFLOAD_OP_FILESIZE:
 +		f = file_of(pkt->socket, pkt->arg);
 +		if (f && f->writable && f->fd >= 0 && (f->wdirect || f->wgrown)) {
@@ -3151,6 +3301,10 @@ diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 +			o->wr_shift_us = WrStats.shift_us;
 +			o->wr_grow_us = WrStats.grow_us;
 +			o->wr_grows = WrStats.grows;
++			o->ee_shifts = EeShift.count;
++			o->ee_shift_us = EeShift.us;
++			o->ee_shift_timeouts = EeShift.timeouts;
++			EeShift.count = EeShift.us = 0;
 +			memset(&WrStats, 0, sizeof(WrStats));	/* (read once a file: its own) */
 +			o->sum_used = SumStats.used;
 +			o->sum_loads = SumStats.loads;

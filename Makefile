@@ -64,11 +64,11 @@ PS2IPS_IRX ?= .deps/ps2/irx/ps2ips.irx
 # lwIP on the IOP: ours, with a TCP send buffer of PS2IP_NM_SND_SEGS segments (ps2sdk's: 4; at most 44)
 PS2IP_NM_IRX ?= .deps/ps2/irx/ps2ip-nm.irx
 PS2IP_NM_SND_SEGS ?= 32
-# its TCP receive window: with PS2_OFFLOAD 12 segments, what SMAP's 16 KiB receive buffer takes in one burst (the
-# IOP takes WRITEs as fast as they come, and a wider window has a wired client send more back to back than the
-# driver drains: frames lost, retransmission timeouts)
+# its TCP receive window: with PS2_OFFLOAD 10 segments, what SMAP's 16 KiB receive buffer holds (some 10.8 full
+# frames): a client sends a window's worth back to back, and when the IOP had not drained it, SMAP wrote new frames
+# over ones not yet read (12 segments: a file got another part of itself at a buffer's start, now and then)
 ifneq ($(PS2_OFFLOAD),)
-PS2IP_NM_TCP_WND ?= 17520
+PS2IP_NM_TCP_WND ?= 14600
 else
 PS2IP_NM_TCP_WND ?= 65535
 endif
