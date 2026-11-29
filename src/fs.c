@@ -492,6 +492,17 @@ static int tree_disconnect(struct smb2_server *srvr, struct smb2_context *smb2, 
 
 /* ---- files ---------------------------------------------------------------------------------------------- */
 
+#ifdef SMBD_PS2_OFFLOAD
+/* a file the IOP writes past FatFs: its size as written, which FatFs' runs ahead of (src/ps2.c) */
+static void offload_size(const struct handle *h, struct stat *st)
+{
+	uint64_t size;
+
+	if (h->offload_sock >= 0 && h->sums_dirty && ps2_offload_size(h->offload_sock, h->offload_fid, &size) == 0)
+		st->st_size = (off_t)size;
+}
+#endif
+
 static void fill_open_reply(struct smb2_create_reply *rep, const struct stat *st, const char *path)
 {
 	rep->creation_time = nt_time(BTIME(st).tv_sec, BTIME(st).tv_nsec);
@@ -758,6 +769,13 @@ static int close_file(struct smb2_server *srvr, struct smb2_context *smb2, struc
 		}
 	}
 	memset(rep, 0, sizeof(*rep));
+#ifdef SMBD_PS2_OFFLOAD
+	/* the IOP lets go of the file first: what it wrote past FatFs is then in FatFs' size and time */
+	if (h->offload_sock >= 0) {
+		ps2_offload_unregister(h->offload_sock, h->offload_fid);
+		h->offload_sock = -1;
+	}
+#endif
 	if ((req->flags & SMB2_CLOSE_FLAG_POSTQUERY_ATTRIB) && stat(h->path, &st) == 0) {
 		rep->flags = SMB2_CLOSE_FLAG_POSTQUERY_ATTRIB;
 		rep->creation_time = nt_time(BTIME(&st).tv_sec, BTIME(&st).tv_nsec);
@@ -1382,6 +1400,9 @@ static int query_info(struct smb2_server *srvr, struct smb2_context *smb2, struc
 	}
 	if ((h->fd >= 0 ? fstat(h->fd, &st) : stat(h->path, &st)) < 0)
 		return reply(smb2, SMB2_QUERY_INFO, status_of(errno));
+#ifdef SMBD_PS2_OFFLOAD
+	offload_size(h, &st);
+#endif
 
 	if (req->info_type == SMB2_0_INFO_FILE) {
 		switch (req->file_info_class) {
@@ -1620,7 +1641,22 @@ static int set_info(struct smb2_server *srvr, struct smb2_context *smb2, struct 
 		if (req->file_info_class == SMB2_FILE_ALLOCATION_INFORMATION &&
 		    (fstat(h->fd, &st) < 0 || size >= (uint64_t)st.st_size))
 			return 0;
+#ifdef SMBD_PS2_OFFLOAD
+		/* a file the IOP writes past FatFs: the IOP sets its size (-1: it keeps none, truncated here) */
+		if (h->offload_sock >= 0 && h->sums_dirty) {
+			int r = ps2_offload_setsize(h->offload_sock, h->offload_fid, size);
+
+			if (r == 0)
+				return 0;
+			if (r == -2)
+				return reply(smb2, SMB2_SET_INFO, SMB2_STATUS_DISK_FULL);
+		}
+#endif
+#ifdef _EE
+		if (ps2_ftruncate(h->fd, size) < 0)
+#else
 		if (ftruncate(h->fd, (off_t)size) < 0)
+#endif
 			return reply(smb2, SMB2_SET_INFO, status_of(errno));
 		return 0;
 	}

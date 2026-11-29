@@ -13,6 +13,8 @@ PS2SDK_COMMIT=e228ff7b61a12ad1192a49338754534362a26e58  # master, 2026-07-26: th
 PS2SDK_SHA256=33a013a023dfddf269cd9d125a9ee2a90faabe4b0153a00f5b9b4e95765ad033
 LWIP_TAG=STABLE-2_2_1_RELEASE                            # ps2sdk's download_dependencies.sh
 LWIP_SHA256=ce0b7461c0ad9602c376f0bf07c5eb7253b48c7bf66f011c6bf3e2a96731c539
+FATFS_COMMIT=18cc3d9e07473a6aa3d783a66224b243a7b4974c   # fjtrujy/FatFs iop-r0.16 (ps2sdk's download_dependencies.sh), 2026-11-30
+FATFS_SHA256=ef0ce9710869f1932c328c5c4b07a707fdf08fa72e203f1fb1fa9ef67e288b81
 PS2IP_TCP_PCBS="${PS2IP_TCP_PCBS:-32}"
 PS2IPS_BUFF_SIZE="${PS2IPS_BUFF_SIZE:-16384}"  # ps2ips.irx: bytes a recv()/send() RPC moves (ps2sdk's: 1024)
 PS2IP_NM_SND_SEGS="${PS2IP_NM_SND_SEGS:-32}"   # ps2ip-nm.irx: TCP send buffer, in segments (ps2sdk's: 4; at most 44, lwIP keeps it in 16 bits)
@@ -30,9 +32,10 @@ out_smap="$root/.deps/ps2/irx/smap.irx"
 out_netman="$root/.deps/ps2/irx/netman.irx"
 out_dev9="$root/.deps/ps2/irx/ps2dev9.irx"
 out_ata="$root/.deps/ps2/irx/ata_bd.irx"
+out_bdmfs="$root/.deps/ps2/irx/bdmfs_fatfs.irx"
 
 [[ -n "${PS2SDK:-}" && -d "$PS2SDK/ee" ]] || { echo "no PS2SDK (use the ps2dev/ps2dev image)" >&2; exit 1; }
-[[ -f "$out" && -f "$out_ips" && -f "$out_irx" && -f "$out_nm" && -f "$out_smap" && -f "$out_netman" && -f "$out_dev9" && -f "$out_ata" ]] && exit 0
+[[ -f "$out" && -f "$out_ips" && -f "$out_irx" && -f "$out_nm" && -f "$out_smap" && -f "$out_netman" && -f "$out_dev9" && -f "$out_ata" && -f "$out_bdmfs" ]] && exit 0
 
 fetch() { # file url sha256
   if [[ ! -f "$src/$1" ]]; then
@@ -44,6 +47,7 @@ fetch() { # file url sha256
 mkdir -p "$src"
 fetch "ps2sdk-$PS2SDK_COMMIT.tar.gz" "https://github.com/ps2dev/ps2sdk/archive/$PS2SDK_COMMIT.tar.gz" "$PS2SDK_SHA256"
 fetch "lwip-$LWIP_TAG.tar.gz" "https://github.com/lwip-tcpip/lwip/archive/refs/tags/$LWIP_TAG.tar.gz" "$LWIP_SHA256"
+fetch "fatfs-$FATFS_COMMIT.tar.gz" "https://github.com/fjtrujy/FatFs/archive/$FATFS_COMMIT.tar.gz" "$FATFS_SHA256"
 
 rm -rf "$build"
 mkdir -p "$build"
@@ -52,6 +56,8 @@ sdk="$build/ps2sdk-$PS2SDK_COMMIT"
 mkdir -p "$sdk/common/external_deps"
 tar -xzf "$src/lwip-$LWIP_TAG.tar.gz" -C "$sdk/common/external_deps"
 mv "$sdk/common/external_deps/lwip-$LWIP_TAG" "$sdk/common/external_deps/lwip"
+tar -xzf "$src/fatfs-$FATFS_COMMIT.tar.gz" -C "$sdk/common/external_deps"
+mv "$sdk/common/external_deps/FatFs-$FATFS_COMMIT" "$sdk/common/external_deps/fatfs"
 # fixes to ps2sdk's sources (patches/ps2sdk-*.patch): receive buffers on the EE's cache lines
 for patch in "$root"/patches/ps2sdk-*.patch; do
   [[ -f "$patch" ]] && patch -s -p1 -d "$sdk" < "$patch"
@@ -122,3 +128,11 @@ cp "$netman_irx" "$out_netman"
 cp "$dev9_irx" "$out_dev9"
 cp "$ata_irx" "$out_ata"
 echo "smap.irx, netman.irx, ps2dev9.irx and ata_bd.irx ${PS2SDK_COMMIT:0:8} in $(dirname "$out_smap")"
+# and the FAT/exFAT file system on BDM (the USB drive's, the fat PS2's hard drive's), with ps2-smbd's ioctls that
+# set a file's allocation and size (patches/ps2sdk-bdmfs-sizeops.patch: ps2ips writes the hard drive's sectors
+# itself), from the same sources and the FatFs ps2sdk pins
+make -C "$sdk/iop/fs/bdmfs_fatfs" PS2SDKSRC="$sdk" >/dev/null
+bdmfs_irx="$(find "$sdk/iop/fs/bdmfs_fatfs" -name bdmfs_fatfs.irx | head -1)"
+[[ -n "$bdmfs_irx" ]] || { echo "bdmfs_fatfs.irx not built" >&2; exit 1; }
+cp "$bdmfs_irx" "$out_bdmfs"
+echo "bdmfs_fatfs.irx ${PS2SDK_COMMIT:0:8} (FatFs ${FATFS_COMMIT:0:8}) in $(dirname "$out_bdmfs")"

@@ -1196,6 +1196,27 @@ unsigned long ps2_heap_largest_kb(void)
 	return (unsigned long)(lo >> 10);
 }
 
+/* our bdmfs_fatfs' ioctl (patches/ps2sdk-bdmfs-sizeops.patch): a file made exactly this long */
+#define BDMFS_IOCTL_TRUNCATE 0x0102
+
+int ps2_ftruncate(int fd, uint64_t size)
+{
+	int iop = ps2sdk_get_iop_fd(fd), r;
+	char drv[8];
+
+	/* a file on our bdmfs_fatfs (USB drives, the hard drive's FAT/exFAT): its ioctl, which ps2sdk's would take
+	   for a no-op (unknown ioctls answer 0 there) */
+	memset(drv, 0, sizeof(drv));
+	if (iop >= 0 && fileXioIoctl2(iop, 0x0003 /* USBMASS_IOCTL_GET_DRIVERNAME */, NULL, 0, drv, sizeof(drv) - 1) >= 0 &&
+	    (!strncmp(drv, "ata", 3) || !strncmp(drv, "usb", 3))) {
+		if ((r = fileXioIoctl2(iop, BDMFS_IOCTL_TRUNCATE, &size, sizeof(size), NULL, 0)) == 0)
+			return 0;
+		errno = r < 0 ? -r : EIO;
+		return -1;
+	}
+	return ftruncate(fd, (off_t)size);
+}
+
 #ifdef SMBD_PS2_OFFLOAD
 /* make ps2 PS2_IOPSTACK=1 PS2_OFFLOAD=1: SMB2 READs answered on the IOP, without the EE. Our ps2ips.irx reads
    each client's SMB2 stream itself (patches/ps2sdk-ps2ips-zzoffload.patch), answers the plain unsigned READs of
@@ -1746,10 +1767,35 @@ void ps2_bench_text(unsigned char *buf, size_t len, unsigned long long offset)
 		buf[i] = offset + i < used ? (unsigned char)text[offset + i] : (offset + i == len - 1 ? '\n' : ' ');
 }
 
+int ps2_offload_size(int sock, const uint8_t file_id[16], uint64_t *size)
+{
+	uint8_t arg[16];
+	int s = ps2sdk_get_iop_fd(sock);
+
+	memcpy(arg, file_id, 16);
+	if (s < 0 || ps2ip_offload(9 /* OFFLOAD_OP_FILESIZE */, s, arg, sizeof(arg)) < 0)
+		return -1;
+	memcpy(size, arg, sizeof(*size));
+	return 0;
+}
+
+int ps2_offload_setsize(int sock, const uint8_t file_id[16], uint64_t size)
+{
+	uint8_t arg[24];
+	int s = ps2sdk_get_iop_fd(sock), r;
+
+	memcpy(arg, file_id, 16);
+	memcpy(arg + 16, &size, sizeof(size));
+	if (s < 0)
+		return -1;
+	r = ps2ip_offload(10 /* OFFLOAD_OP_SETSIZE */, s, arg, sizeof(arg));
+	return r == 0 ? 0 : r == -2 ? -2 : -1;
+}
+
 void ps2_offload_unregister(int sock, const uint8_t file_id[16])
 {
 	uint8_t arg[16];
-	uint32_t st[11] = { 0 }, b[42] = { 0 }; /* ps2ips' offload_stats; ps2ip-nm's bulk counters, the SMAP driver's timing */
+	uint32_t st[25] = { 0 }, b[45] = { 0 }; /* ps2ips' offload_stats; ps2ip-nm's bulk counters, the SMAP driver's timing */
 	int s = ps2sdk_get_iop_fd(sock);
 
 	if (sums_open_files > 0)
@@ -1794,6 +1840,23 @@ void ps2_offload_unregister(int sock, const uint8_t file_id[16])
 		smbd_log("bulk send passes whole %lu ms (of %lu ms sending), the source's release %lu ms, data ready %lu ms",
 		         (unsigned long)(b[38] / 2304), (unsigned long)b[6] / 1000, (unsigned long)(b[39] / 2304),
 		         (unsigned long)(b[40] / 2304));
+	if (smbd_trace && st[11] != 0)
+		smbd_log("writer thread: %lu buffers, %lu KiB in %lu ms writing (%lu kB/s while writing), %lu ms waiting for data",
+		         (unsigned long)st[11], (unsigned long)st[14], (unsigned long)st[12] / 1000,
+		         (unsigned long)(st[12] ? (uint64_t)st[14] * 1024000 / st[12] : 0), (unsigned long)st[13] / 1000);
+	if (smbd_trace && (b[42] != 0 || b[43] != 0))
+		smbd_log("bulk receive: %lu frames written over by SMAP before their data was read; SMAP's Rx read pointer at "
+		         "2 mod 4: %s (read %08lx)",
+		         (unsigned long)b[42], b[43] == 1 ? "taken (a payload can go lined up)" : b[43] == 2 ? "by words only" :
+		                               b[43] == 3 ? "neither" : "not tried", (unsigned long)b[44]);
+	if (smbd_trace && st[15] != 0)
+		smbd_log("written past FatFs: %lu buffers in %lu ATA commands; ms starting them %lu, moving data %lu, waiting "
+		         "for their end %lu; %lu steps, %lu with nothing ready",
+		         (unsigned long)st[15], (unsigned long)st[16], (unsigned long)st[17] / 1000, (unsigned long)st[18] / 1000,
+		         (unsigned long)st[19] / 1000, (unsigned long)st[20], (unsigned long)st[21]);
+	if (smbd_trace && st[11] != 0)
+		smbd_log("writer: ms moving data back into line %lu, growing the allocation %lu (%lu times)",
+		         (unsigned long)st[22] / 1000, (unsigned long)st[23] / 1000, (unsigned long)st[24]);
 	if (smbd_trace)
 		smbd_log("IOP memory: largest free block %lu KiB, %lu KiB free in all", (unsigned long)st[9] / 1024,
 		         (unsigned long)st[10] / 1024);

@@ -30,12 +30,16 @@ A file on the hard drive is read by the bulk send's pump (atad's non-blocking co
 running, at most 8 sectors a call, the network first while data is read ahead); its table of segment sums
 (.NAME.smbdsum, made by the EE) is read in 32 KiB windows at a READ's start and looked up per segment.
 OFFLOAD_OP_RELEASE frees the buffers before the EE runs another program.
+A writable file on the hard drive is written past FatFs by the writer thread: its clusters allocated 8 MiB
+ahead through our bdmfs_fatfs (EXTEND), its sectors written with atad's non-blocking commands, partial sectors
+read first; its size as written kept here (OFFLOAD_OP_FILESIZE, OFFLOAD_OP_SETSIZE for the EE) and FatFs' cut
+down to it when the file is let go. More than FRAGS_MAX fragments: by FatFs as before.
 Applies after the other ps2sdk-ps2ips-* patches.
 
 diff -ruN a/common/include/ps2ip_rpc.h b/common/include/ps2ip_rpc.h
 --- a/common/include/ps2ip_rpc.h
 +++ b/common/include/ps2ip_rpc.h
-@@ -46,6 +46,79 @@
+@@ -46,6 +46,97 @@
      PS2IPS_ID_COUNT
  };
  
@@ -51,6 +55,10 @@ diff -ruN a/common/include/ps2ip_rpc.h b/common/include/ps2ip_rpc.h
 +#define OFFLOAD_FILE_SUMS	2	/* .NAME.smbdsum beside it is its table of segment sums, checked by the EE */
 +#define OFFLOAD_OP_BENCH	6	/* a drive test on the IOP: arg is an offload_bench (dir, size); it runs on its own */
 +#define OFFLOAD_OP_BENCH_RESULT	7	/* its progress and results: arg becomes an offload_bench */
++#define OFFLOAD_OP_FILESIZE	9	/* a writable file the IOP writes past FatFs: arg (its FileId) becomes its size as
++					   written, an s64 (FatFs' is larger meanwhile); -1: not such a file */
++#define OFFLOAD_OP_SETSIZE	10	/* such a file made this long (SET_INFO's end of file): arg is its FileId and a u64;
++					   -1: not such a file (the EE truncates it), -2: it failed */
 +#define OFFLOAD_OP_RELEASE	8	/* before the EE runs another program: the read-ahead ring and the other buffers
 +					   freed (the IOP's loader needs the memory), files read ahead no more; arg becomes
 +					   u32[4]: the largest free block and the free memory in all, before and after */
@@ -110,6 +118,20 @@ diff -ruN a/common/include/ps2ip_rpc.h b/common/include/ps2ip_rpc.h
 +    u32 sum_failed;     /* READs of a file with a table it could not serve */
 +    u32 iop_max_free;   /* the IOP's largest free block, bytes */
 +    u32 iop_total_free; /* and its free memory in all */
++    u32 wr_jobs;        /* the writer thread since the last look: buffers written, */
++    u32 wr_write_us;    /* us in their seek and write, */
++    u32 wr_idle_us;     /* us waiting for one, */
++    u32 wr_kb;          /* KiB written */
++    u32 wr_direct;      /* buffers written past FatFs, */
++    u32 wr_cmds;        /* in so many ATA commands, */
++    u32 wr_start_us;    /* us starting them (atad's lock waited for), */
++    u32 wr_move_us;     /* moving their data, */
++    u32 wr_finish_us;   /* waiting for their end, */
++    u32 wr_steps;       /* steps, */
++    u32 wr_empty_steps; /* steps with nothing to move */
++    u32 wr_shift_us;    /* us moving buffers' data back into line, */
++    u32 wr_grow_us;     /* us growing the allocation (bdmfs' EXTEND, the fragment list), */
++    u32 wr_grows;       /* times */
 +} offload_stats;
 +
  typedef struct
@@ -371,7 +393,7 @@ diff -ruN a/iop/tcpip/tcpips/src/irx_imports.h b/iop/tcpip/tcpips/src/irx_import
 diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 --- a/iop/tcpip/tcpips/src/offload.c
 +++ b/iop/tcpip/tcpips/src/offload.c
-@@ -0,0 +1,2489 @@
+@@ -0,0 +1,2767 @@
 +/*
 + * ps2-smbd's SMB2 offload (not in ps2sdk). For a socket the EE has enabled, ps2ips reads the TCP stream
 + * itself and splits it into SMB2 PDUs (a 4-byte length, the 64-byte header, the command's fixed part).
@@ -479,6 +501,13 @@ diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 +	int sum_nfrags;
 +	struct frag sum_frags[SUMS_FRAGS];
 +	u32 sum_step, sum_phase, sum_count;
++	/* writable on an ATA drive (wdirect): the writer writes its sectors itself, past FatFs (wd_write()). Its size
++	   as written (wsize: what the EE is told meanwhile), its allocation (walloc: FatFs' size, grown WALLOC_STEP at
++	   a time by bdmfs' EXTEND, truncated to wsize when the file is let go; wgrown once it has been), its
++	   fragments (wfrags, read again after each growth) */
++	int wdirect, wgrown, wwrote, wnfrags;
++	struct frag wfrags[FRAGS_MAX];
++	s64 wsize, walloc;
 +};
 +
 +struct off_sock {
@@ -603,6 +632,20 @@ diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 +#define IOCTL_GET_DRIVERNAME	0x0003
 +#define IOCTL_GET_FRAGLIST	0x0005
 +#define IOCTL_GET_DEVNR		0x0006
++
++/* fd's drive when it is an ATA one (bdmfs_fatfs on ata_bd): 0 with *dev, else -1 */
++static int file_dev(int fd, int *dev)
++{
++	char name[8];
++	u32 nr = 0;
++
++	memset(name, 0, sizeof(name));
++	if (iomanX_ioctl2(fd, IOCTL_GET_DRIVERNAME, NULL, 0, name, sizeof(name) - 1) < 0 || name[0] != 'a' ||
++	    name[1] != 't' || name[2] != 'a' || iomanX_ioctl2(fd, IOCTL_GET_DEVNR, NULL, 0, &nr, sizeof(nr)) < 0)
++		return -1;
++	*dev = (int)nr;
++	return 0;
++}
 +
 +/* fd's fragments on an ATA drive: how many (frags[] holds up to FRAGS_MAX), with *dev the drive; -1 otherwise */
 +static int file_frags(int fd, struct frag *frags, int *dev)
@@ -1220,6 +1263,7 @@ diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 +	int buf, fd, resp;
 +	u32 lead, shift, len;
 +	s64 off;
++	struct off_file *file;
 +} WrJob[RING_BUFS];
 +
 +/* n bytes from src to dst a few bytes before it (overlapping): words stored aligned, loaded as they lie */
@@ -1235,6 +1279,35 @@ diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 +	while (n > 0 && ((u32)dst & 3) != 0) {
 +		*dst++ = *src++;
 +		n--;
++	}
++	if (((u32)src & 3) != 0) {
++		/* each word from the two aligned words it straddles: one load a word (the IOP has no data cache, and
++		   its unaligned loads are two: 32 KiB took some 5 ms, the most of the writer's time while uploading).
++		   It reads up to a word past the end: the buffers have slack there */
++		const u32 *a = (const u32 *)((u32)src & ~3u);
++		u32 lo = ((u32)src & 3) * 8, hi = 32 - lo, cur = *a++;
++
++		d = (u32 *)dst;
++		for (; n >= 16; n -= 16, d += 4, a += 4) {
++			u32 w0 = a[0], w1 = a[1], w2 = a[2], w3 = a[3];
++
++			d[0] = (cur >> lo) | (w0 << hi);
++			d[1] = (w0 >> lo) | (w1 << hi);
++			d[2] = (w1 >> lo) | (w2 << hi);
++			d[3] = (w2 >> lo) | (w3 << hi);
++			cur = w3;
++		}
++		for (; n >= 4; n -= 4, a++) {
++			u32 w = *a;
++
++			*d++ = (cur >> lo) | (w << hi);
++			cur = w;
++		}
++		dst = (u8 *)d;
++		src = (const u8 *)a - 4 + ((u32)src & 3);
++		while (n-- > 0)
++			*dst++ = *src++;
++		return;
 +	}
 +	d = (u32 *)dst;
 +	s = (const unaligned_u32 *)src;
@@ -1255,23 +1328,197 @@ diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 +}
 +static volatile unsigned int WrHead, WrTail;	/* WrJob[] taken by the writer, queued */
 +static int WrSema = -1, WrThreadId = -1;
++/* the writer's time: jobs written, us in their seek and write, us waiting for a job, the bytes */
++static struct {
++	u32 jobs, write_us, idle_us, kb;
++	u32 direct, cmds, start_us, move_us, finish_us, steps, empty_steps;	/* written past FatFs (wd_io()) */
++	u32 shift_us, grow_us, grows;	/* buffers' data moved back into line; allocations grown */
++} WrStats;
++
++static u32 bench_us(const iop_sys_clock_t *a, const iop_sys_clock_t *b);
++
++/* ---- a file on an ATA drive written past FatFs (f->wdirect): its clusters allocated through bdmfs_fatfs (its
++   EXTEND ioctl, WALLOC_STEP at a time), its sectors (its fragment list) written with atad's non-blocking
++   commands, polled: FatFs' write through atad waited for the drive's interrupt each time and woke behind the
++   bulk receive (the RPC thread, higher), some 6 ms a 32 KiB buffer while uploading (34 MB/s alone). The size
++   the client sees is wsize; FatFs' (walloc) is cut down to it when the file is let go (file_drop()). ---- */
++#define WALLOC_STEP		(8 * 1024 * 1024)	/* a power of two */
++#define BDMFS_IOCTL_EXTEND	0x0101			/* our bdmfs_fatfs (patches/ps2sdk-bdmfs-sizeops.patch) */
++#define BDMFS_IOCTL_TRUNCATE	0x0102
++#define BDMFS_IOCTL_SYNC	0x0103
++static u8 WrBounce[512] __attribute__((aligned(64)));	/* a sector partly written: read, changed, written */
++
++/* nsec sectors of f from offset off (a sector boundary) to the drive from buf (dir 1), or into buf (dir 0):
++   0, or -1 */
++static int wd_io(struct off_file *f, s64 off, u8 *buf, u32 nsec, int dir)
++{
++	while (nsec > 0) {
++		u64 lba = 0;
++		u32 left = 0, moved = 0;
++		int r, k;
++
++		iop_sys_clock_t c0, c1, c2, c3;
++
++		if (frags_lba(f->wfrags, f->wnfrags, off, &lba, &left) < 0)
++			return -1;
++		GetSystemTime(&c0);
++		if ((r = AtaNbStart(f->dev, lba, MIN(nsec, MIN(left, 256)), dir)) <= 0)
++			return -1;
++		GetSystemTime(&c1);
++		while (moved < (u32)r) {
++			if ((k = AtaNbStep(buf + moved * 512, 31)) < 0)
++				return -1;
++			moved += (u32)k;	/* (0: the drive not ready for more yet, asked again at once) */
++			WrStats.steps++;
++			if (k == 0)
++				WrStats.empty_steps++;
++		}
++		GetSystemTime(&c2);
++		while ((k = AtaNbFinish()) == 0)
++			;
++		GetSystemTime(&c3);
++		WrStats.cmds++;
++		WrStats.start_us += bench_us(&c0, &c1);
++		WrStats.move_us += bench_us(&c1, &c2);
++		WrStats.finish_us += bench_us(&c2, &c3);
++		if (k != 1)
++			return -1;
++		buf += (u32)r * 512;
++		off += (s64)r * 512;
++		nsec -= (u32)r;
++	}
++	return 0;
++}
++
++/* f allocated to cover end (WALLOC_STEP at a time), its fragments read again: 0, or -1 (the drive full, more
++   fragments than FRAGS_MAX: FatFs writes it from now) */
++static int wd_grow(struct off_file *f, s64 end)
++{
++	u64 want = ((u64)end + WALLOC_STEP - 1) & ~(u64)(WALLOC_STEP - 1);
++	int n;
++
++	iop_sys_clock_t c0, c1;
++
++	GetSystemTime(&c0);
++	if ((s64)want > f->walloc) {
++		f->wgrown = 1;
++		if (iomanX_ioctl2(f->fd, BDMFS_IOCTL_EXTEND, &want, sizeof(want), NULL, 0) < 0)
++			return -1;
++		f->walloc = (s64)want;
++	}
++	n = iomanX_ioctl2(f->fd, IOCTL_GET_FRAGLIST, NULL, 0, f->wfrags, sizeof(struct frag) * FRAGS_MAX);
++	GetSystemTime(&c1);
++	WrStats.grow_us += bench_us(&c0, &c1);
++	WrStats.grows++;
++	if (n <= 0 || n > FRAGS_MAX)
++		return -1;
++	f->wnfrags = n;
++	return 0;
++}
++
++/* len bytes at data to f's offset off, straight to its sectors: 0, or -1 (nothing changed that FatFs writing it
++   again would not put right) */
++static int wd_write(struct off_file *f, s64 off, u8 *data, u32 len)
++{
++	s64 end = off + len;
++	u32 head = (u32)off & 511, n, whole;
++
++	if ((end > f->walloc || f->wnfrags == 0) && wd_grow(f, end > f->walloc ? end : f->walloc) < 0)
++		return -1;
++	if (head != 0) {
++		/* a first sector only partly written: read, the data put in, written */
++		n = MIN(len, 512 - head);
++		if (wd_io(f, off - head, WrBounce, 1, 0) < 0)
++			return -1;
++		memcpy(WrBounce + head, data, n);
++		if (wd_io(f, off - head, WrBounce, 1, 1) < 0)
++			return -1;
++		off += n;
++		data += n;
++		len -= n;
++	}
++	whole = len & ~511u;
++	if (whole != 0 && wd_io(f, off, data, whole >> 9, 1) < 0)
++		return -1;
++	off += whole;
++	data += whole;
++	len -= whole;
++	if (len != 0) {
++		/* a last sector partly written: its rest kept (read first) where the file has data there */
++		if (off < f->wsize && wd_io(f, off, WrBounce, 1, 0) < 0)
++			return -1;
++		memcpy(WrBounce, data, len);
++		if (wd_io(f, off, WrBounce, 1, 1) < 0)
++			return -1;
++	}
++	return 0;
++}
++
++/* f let go, its writes written: FatFs' size (the allocation grown ahead) cut down to the size written, the file's
++   entry written with its time (FatFs saw none of the writes), FatFs' window dropped */
++static void wd_finish(struct off_file *f)
++{
++	u32 modified = 1;
++	u64 size;
++
++	if (!f->writable || f->fd < 0)
++		return;
++	if (f->wgrown && f->walloc != f->wsize) {
++		size = (u64)f->wsize;
++		iomanX_ioctl2(f->fd, BDMFS_IOCTL_TRUNCATE, &size, sizeof(size), NULL, 0);
++		f->walloc = f->wsize;
++	}
++	if (f->wwrote || f->wgrown)
++		iomanX_ioctl2(f->fd, BDMFS_IOCTL_SYNC, &modified, sizeof(modified), NULL, 0);
++	f->wgrown = f->wwrote = 0;
++}
 +
 +static void WriterThread(void *arg)
 +{
++	iop_sys_clock_t t0, t1;
++
 +	(void)arg;
 +	for (;;) {
++		GetSystemTime(&t0);
 +		WaitSema(WrSema);
++		GetSystemTime(&t1);
++		WrStats.idle_us += bench_us(&t0, &t1);
 +		while (WrHead != WrTail) {
 +			int k = WrHead % RING_BUFS, n = -1, intr;
 +			struct wr_resp *r = &WrResp[WrJob[k].resp];
++			struct off_file *f;
 +
 +			u8 *data = Ring[WrJob[k].buf].data + WrJob[k].lead;
 +
++			GetSystemTime(&t0);
 +			/* the file system writes whole sectors by DMA from aligned memory (the hard drive) */
-+			if (WrJob[k].shift)
++			if (WrJob[k].shift) {
++				iop_sys_clock_t c1;
++
 +				shift_down(data, data + WrJob[k].shift, WrJob[k].len);
-+			if (file_seek(WrJob[k].fd, WrJob[k].off, 0 /* SEEK_SET */) == WrJob[k].off)
-+				n = iomanX_write(WrJob[k].fd, data, (int)WrJob[k].len);
++				GetSystemTime(&c1);
++				WrStats.shift_us += bench_us(&t0, &c1);
++			}
++			f = WrJob[k].file;
++			if (f->wdirect && wd_write(f, WrJob[k].off, data, WrJob[k].len) == 0) {
++				n = (int)WrJob[k].len;
++				f->wwrote = 1;
++				WrStats.direct++;
++			} else {
++				if (f->wdirect) {
++					/* by FatFs from now: its window may hold a sector written past it */
++					f->wdirect = 0;
++					iomanX_ioctl2(f->fd, BDMFS_IOCTL_SYNC, NULL, 0, NULL, 0);
++				}
++				if (file_seek(WrJob[k].fd, WrJob[k].off, 0 /* SEEK_SET */) == WrJob[k].off)
++					n = iomanX_write(WrJob[k].fd, data, (int)WrJob[k].len);
++			}
++			if (n == (int)WrJob[k].len && WrJob[k].off + n > f->wsize)
++				f->wsize = WrJob[k].off + n;
++			GetSystemTime(&t1);
++			WrStats.write_us += bench_us(&t0, &t1);
++			WrStats.jobs++;
++			WrStats.kb += WrJob[k].len >> 10;
 +			CpuSuspendIntr(&intr);
 +			if (n != (int)WrJob[k].len && r->status == 0)
 +				r->status = (n >= 0 || n == -28 /* ENOSPC */) ? STATUS_DISK_FULL : STATUS_UNEXPECTED_IO;
@@ -1327,10 +1574,11 @@ diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 +	}
 +}
 +
-+static void wr_queue(int buf, int fd, s64 off, u32 lead, u32 shift, u32 len, int resp)
++static void wr_queue(struct off_file *f, int buf, int fd, s64 off, u32 lead, u32 shift, u32 len, int resp)
 +{
 +	int k = WrTail % RING_BUFS, intr;
 +
++	WrJob[k].file = f;
 +	WrJob[k].buf = buf;
 +	WrJob[k].fd = fd;
 +	WrJob[k].off = off;
@@ -1375,6 +1623,7 @@ diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 +		return;
 +	if (f->writable)
 +		wr_wait(f->socket);
++	wd_finish(f);
 +	f->used = 0;
 +	if (SumWin.file == f)
 +		SumWin.file = NULL;	/* (the slot's next file is another) */
@@ -2317,7 +2566,7 @@ diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 +	if (st->wr_file->fd >= 0) {
 +		st->wr_fill += n;
 +		if (st->wr_lead + st->wr_fill == RING_BUF_SIZE || st->wr_left == 0) {
-+			wr_queue(st->wr_buf - 1, st->wr_file->fd, st->wr_buf_off, st->wr_lead, st->wr_shift, st->wr_fill,
++			wr_queue(st->wr_file, st->wr_buf - 1, st->wr_file->fd, st->wr_buf_off, st->wr_lead, st->wr_shift, st->wr_fill,
 +			         st->wr_resp);
 +			st->wr_buf = 0;
 +		}
@@ -2735,6 +2984,14 @@ diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 +		memcpy(f->tree_id, a->tree_id, 4);
 +		f->fd = a->fd;
 +		f->writable = (a->flags & OFFLOAD_FILE_WRITABLE) && (a->fd < 0 || WriterStart() == 0);
++		/* written past FatFs: on an ATA drive, with atad's non-blocking commands there */
++		f->wdirect = f->wgrown = f->wwrote = f->wnfrags = 0;
++		f->wsize = f->walloc = 0;
++		if (f->writable && a->fd >= 0 && ata_nb_find() == 0 && file_dev(a->fd, &f->dev) == 0 &&
++		    (f->walloc = file_seek(a->fd, 0, 2 /* SEEK_END */)) >= 0) {
++			f->wsize = f->walloc;
++			f->wdirect = 1;
++		}
 +		f->rfd = -1;
 +		f->nfrags = 0;
 +		f->sum_nfrags = 0;
@@ -2807,6 +3064,34 @@ diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 +		memcpy(pkt->arg, &Bench, sizeof(Bench));
 +		result = 0;
 +		break;
++	case OFFLOAD_OP_FILESIZE:
++		f = file_of(pkt->socket, pkt->arg);
++		if (f && f->writable && f->fd >= 0 && (f->wdirect || f->wgrown)) {
++			s64 size;
++
++			wr_wait(pkt->socket);
++			size = f->wsize;
++			memcpy(pkt->arg, &size, sizeof(size));
++			result = 0;
++		}
++		break;
++	case OFFLOAD_OP_SETSIZE:
++		f = file_of(pkt->socket, pkt->arg);
++		if (f && f->writable && f->fd >= 0 && (f->wdirect || f->wgrown)) {
++			u64 size;
++
++			memcpy(&size, pkt->arg + 16, sizeof(size));
++			wr_wait(pkt->socket);
++			result = -2;
++			if (iomanX_ioctl2(f->fd, BDMFS_IOCTL_TRUNCATE, &size, sizeof(size), NULL, 0) == 0) {
++				f->wsize = f->walloc = (s64)size;
++				f->wnfrags = 0;	/* (read again at the next write) */
++				f->wgrown = 0;
++				f->wwrote = 1;
++				result = 0;
++			}
++		}
++		break;
 +	case OFFLOAD_OP_RELEASE: {
 +		u32 *o = (u32 *)pkt->arg;
 +		int n, intr;
@@ -2852,6 +3137,21 @@ diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 +			o->errors = st->errors;
 +			o->writes = st->writes;
 +			o->write_kb = st->write_kb;
++			o->wr_jobs = WrStats.jobs;
++			o->wr_write_us = WrStats.write_us;
++			o->wr_idle_us = WrStats.idle_us;
++			o->wr_kb = WrStats.kb;
++			o->wr_direct = WrStats.direct;
++			o->wr_cmds = WrStats.cmds;
++			o->wr_start_us = WrStats.start_us;
++			o->wr_move_us = WrStats.move_us;
++			o->wr_finish_us = WrStats.finish_us;
++			o->wr_steps = WrStats.steps;
++			o->wr_empty_steps = WrStats.empty_steps;
++			o->wr_shift_us = WrStats.shift_us;
++			o->wr_grow_us = WrStats.grow_us;
++			o->wr_grows = WrStats.grows;
++			memset(&WrStats, 0, sizeof(WrStats));	/* (read once a file: its own) */
 +			o->sum_used = SumStats.used;
 +			o->sum_loads = SumStats.loads;
 +			o->sum_failed = SumStats.failed;

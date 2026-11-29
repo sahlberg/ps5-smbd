@@ -1,0 +1,81 @@
+ps2-smbd's change to the FAT/exFAT file system on BDM (bdmfs_fatfs, built from ps2sdk's source with lwIP on the
+IOP, tools/build-ps2ip.sh): ioctls on an open file for a writer that writes the file's sectors itself (ps2ips
+writes the fat PS2's hard drive by DMA, past FatFs):
+- 0x0101 EXTEND (u64 size): the file made at least that long, its clusters allocated, nothing written. exFAT
+  keeps no allocation past what the size covers, so the size grows; the writer truncates what is left over.
+- 0x0102 TRUNCATE (u64 size): the file made exactly that long (also SMB2's SET_INFO end of file, which the
+  EE's ftruncate() could not do).
+- 0x0103 SYNC: the file's entry written, FatFs' one sector window (FF_FS_TINY) dropped: it may hold a sector
+  the writer has written since.
+The file's position stays where it was.
+
+diff -ruN a/iop/fs/bdmfs_fatfs/src/fs_driver.c b/iop/fs/bdmfs_fatfs/src/fs_driver.c
+--- a/iop/fs/bdmfs_fatfs/src/fs_driver.c
++++ b/iop/fs/bdmfs_fatfs/src/fs_driver.c
+@@ -734,6 +734,54 @@
+     return iFragCount;
+ }
+ 
++/* ps2-smbd: the file's allocation and size, for a writer that writes its sectors itself (ps2ips on the IOP:
++   the hard drive's sectors by DMA, past FatFs). EXTEND: the file made at least data's u64 bytes long, clusters
++   allocated but nothing written (exFAT keeps no other allocation than its size covers: the size grows; the
++   writer truncates the rest at the end). TRUNCATE: made exactly data's u64 bytes long. SYNC: the file's entry
++   written and FatFs' sector window dropped (it may hold a sector the writer has since written); with data's u32
++   non-zero the file counts as modified (its time set: FatFs saw none of the writes). The file's position is
++   kept. 0, or a negative errno. */
++#define BDMFS_IOCTL_EXTEND   0x0101
++#define BDMFS_IOCTL_TRUNCATE 0x0102
++#define BDMFS_IOCTL_SYNC     0x0103
++#ifndef FA_MODIFIED
++#define FA_MODIFIED 0x40	/* (ff.c's) */
++#endif
++
++static int fs_size_op(FIL *file, int cmd, const void *data, unsigned int datalen)
++{
++    FSIZE_t size, pos = file->fptr;
++    FRESULT res = FR_OK;
++
++    if (cmd == BDMFS_IOCTL_SYNC) {
++        if (data != NULL && datalen >= sizeof(u32) && *(const u32 *)data != 0)
++            file->flag |= FA_MODIFIED;
++    } else {
++        if (data == NULL || datalen < sizeof(u64))
++            return -EINVAL;
++        size = (FSIZE_t) * (const u64 *)data;
++        if (cmd == BDMFS_IOCTL_EXTEND) {
++            if (size > file->obj.objsize) {
++                res = f_lseek(file, size);	/* (in write mode: the clusters allocated, the size grown) */
++                if (res == FR_OK && file->fptr != size)
++                    res = FR_DENIED;	/* the drive full: FatFs stopped short */
++            }
++        } else {
++            res = f_lseek(file, size);
++            if (res == FR_OK)
++                res = f_truncate(file);
++            if (pos > size)
++                pos = size;
++        }
++    }
++    if (res == FR_OK)
++        res = f_sync(file);
++    file->obj.fs->winsect = (LBA_t)0 - 1;	/* (written by f_sync() if it was dirty) */
++    if (res == FR_OK && file->fptr != pos)
++        res = f_lseek(file, pos);
++    return res == FR_OK ? 0 : res == FR_DENIED ? -ENOSPC : -EIO;
++}
++
+ //---------------------------------------------------------------------------
+ int fs_ioctl2(iop_file_t *fd, int cmd, void *data, unsigned int datalen, void *rdata, unsigned int rdatalen)
+ {
+@@ -789,6 +837,11 @@
+         case USBMASS_IOCTL_GET_FRAGLIST:
+             ret = get_frag_list(file, rdata, rdatalen);
+             break;
++        case BDMFS_IOCTL_EXTEND:
++        case BDMFS_IOCTL_TRUNCATE:
++        case BDMFS_IOCTL_SYNC:
++            ret = fs_size_op(file, cmd, data, datalen);
++            break;
+         case USBMASS_IOCTL_GET_DEVICE_NUMBER:
+         {
+             // Check for a return buffer and copy the device number. If no buffer is provided return an error.

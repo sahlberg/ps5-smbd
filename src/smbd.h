@@ -39,6 +39,9 @@ void ps2_log_udp(const char *line); /* the PS2's log to SMBD_PS2_LOGHOST, UDP po
 void ps2_exec(const char *path); /* runs the ELF at path instead of this one; returns only if it cannot */
 #endif
 #ifdef _EE
+/* a file made size bytes long (SET_INFO's end of file): on the IOP's FAT/exFAT by our bdmfs_fatfs' ioctl (the EE's
+   ftruncate() cannot), else ftruncate(); 0, or -1 with errno (src/ps2.c) */
+int ps2_ftruncate(int fd, uint64_t size);
 /* the log kept in memory: len bytes from offset, oldest first (src/main.c); a file named smbd-memlog* */
 void smbd_memlog_read(unsigned char *buf, size_t len, unsigned long long offset);
 #endif
@@ -51,6 +54,11 @@ void ps2_offload_connection(int fd); /* the IOP reads this client's SMB2 stream 
 int ps2_offload_register(int sock, const uint8_t file_id[16], uint64_t session_id, uint32_t tree_id, int fd,
                          const char *path, int writable);
 void ps2_offload_unregister(int sock, const uint8_t file_id[16]); /* before the file is closed */
+/* a writable file the IOP writes past FatFs (FatFs' size runs ahead meanwhile): its size as written, 0 with
+   *size, or -1 when the IOP does not keep one; made size bytes long: 0, -1 not the IOP's (truncate it as usual),
+   -2 failed */
+int ps2_offload_size(int sock, const uint8_t file_id[16], uint64_t *size);
+int ps2_offload_setsize(int sock, const uint8_t file_id[16], uint64_t size);
 /* the drive test in the folder of path, on the IOP (a file named smbd-bench* opened for writing); its results
    as text, len bytes from offset, padded with spaces */
 void ps2_bench_start(const char *path);

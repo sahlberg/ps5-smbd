@@ -22,6 +22,10 @@ where its time goes, in the trace log.
 The bulk receive also acknowledges when the client pauses (Rx empty for two polls, data not acknowledged): a
 client in slow start or after a timeout sends fewer segments than the next count. Its ACKs carry lwIP's
 sequence number as it is then (lwIP sends the replies to earlier WRITEs meanwhile).
+Its window is at most 10 segments, what SMAP's 16 KiB receive buffer holds: a client let send more overran it,
+and SMAP wrote newer frames over ones whose headers had been read and not yet their data (the file got data from
+15768 bytes on at a buffer's start). After a frame's data is taken its sequence number is read again; changed,
+the receive fails rather than the file be written wrong.
 
 diff -ruN a/iop/tcpip/tcpip/Makefile b/iop/tcpip/tcpip/Makefile
 --- a/iop/tcpip/tcpip/Makefile
@@ -56,7 +60,7 @@ diff -ruN a/iop/tcpip/tcpip-netman/src/exports.tab b/iop/tcpip/tcpip-netman/src/
 diff -ruN a/iop/tcpip/tcpip-netman/src/imports.lst b/iop/tcpip/tcpip-netman/src/imports.lst
 --- a/iop/tcpip/tcpip-netman/src/imports.lst
 +++ b/iop/tcpip/tcpip-netman/src/imports.lst
-@@ -74,3 +74,24 @@
+@@ -74,3 +74,25 @@
  stdio_IMPORTS_start
  I_printf
  stdio_IMPORTS_end
@@ -80,6 +84,7 @@ diff -ruN a/iop/tcpip/tcpip-netman/src/imports.lst b/iop/tcpip/tcpip-netman/src/
 +I_SmapProfInit
 +I_SmapRxPollHdr
 +I_SmapTxDirectBusy
++I_SmapRxProbe
 +smap_IMPORTS_end
 diff -ruN a/iop/tcpip/tcpip-netman/src/irx_imports.h b/iop/tcpip/tcpip-netman/src/irx_imports.h
 --- a/iop/tcpip/tcpip-netman/src/irx_imports.h
@@ -105,7 +110,7 @@ diff -ruN a/iop/tcpip/tcpip-netman/src/ps2ip.c b/iop/tcpip/tcpip-netman/src/ps2i
  #include "lwip/prot/dhcp.h"
  #include "lwip/netif.h"
  #include "lwip/dhcp.h"
-@@ -262,8 +265,1250 @@
+@@ -262,8 +265,1274 @@
  	pbuf_free(packet);
  }
  
@@ -849,6 +854,7 @@ diff -ruN a/iop/tcpip/tcpip-netman/src/ps2ip.c b/iop/tcpip/tcpip-netman/src/ps2i
 +{
 +	u32 segs, acks, drops, wupd, passed, bounced, waits, ackfail;
 +	u32 idle_acks;	/* ACKs sent because the client stopped sending */
++	u32 overrun;	/* frames whose data SMAP wrote over before it was read */
 +} RecvStats;
 +
 +/* the ACK frame, built once a receive (our seq does not move, its IP ID stays, so the IP header and its checksum
@@ -1005,12 +1011,19 @@ diff -ruN a/iop/tcpip/tcpip-netman/src/ps2ip.c b/iop/tcpip/tcpip-netman/src/ps2i
 +}
 +
 +/* the window: the sink's room, in whole segments (no silly small windows: the client's segments stay full) */
++/* at most what SMAP's 16 KiB receive buffer holds (some 10.8 full frames): a client let send more back to back
++   than the bulk receive drained overran it, and SMAP wrote new frames over ones whose headers had been read but
++   not yet their data (a buffer's worth of the file, 15768 bytes on, turned up where it did not belong) */
++#define RECV_WND_MAX	(10 * 1460)
++
 +static u32 RecvWindow(const struct bulk_sink *sink, u32 nxt, u32 end)
 +{
 +	u32 w = sink->space(sink->ctx), cap = end - nxt + TCP_WND;
 +
 +	if (w > cap)
 +		w = cap;
++	if (w > RECV_WND_MAX)
++		w = RECV_WND_MAX;
 +	if (w > 0xffff)
 +		w = 0xffff;
 +	return w - w % 1460;
@@ -1208,6 +1221,20 @@ diff -ruN a/iop/tcpip/tcpip-netman/src/ps2ip.c b/iop/tcpip/tcpip-netman/src/ps2i
 +			sink->took(sink->ctx, c);
 +			k += c;
 +		}
++		/* the frame still the one whose headers were read (its sequence number again): else SMAP had written a
++		   newer one over it meanwhile, and the data taken is not the stream's: the receive fails, rather than the
++		   file be written wrong (the window keeps that from happening, RECV_WND_MAX) */
++		{
++			u32 again = 0;
++
++			SmapRxDirectRead(14 + 20 + 4, &again, 4);
++			if (memcmp(&again, tcp + 4, 4) != 0) {	/* (tcp + 4 is at 2 mod 4: bytes) */
++				RecvStats.overrun++;
++				why = 5;
++				SmapRxDirectDone();
++				break;
++			}
++		}
 +		nxt += k;
 +		progressed = 1;
 +		if (k < take) {
@@ -1306,7 +1333,7 @@ diff -ruN a/iop/tcpip/tcpip-netman/src/ps2ip.c b/iop/tcpip/tcpip-netman/src/ps2i
 +		return;
 +	}
 +	LOCK_TCPIP_CORE();
-+	memset(out, 0, 42 * sizeof(u32));
++	memset(out, 0, 45 * sizeof(u32));
 +	out[0] = BulkStats.pure_acks;
 +	out[1] = BulkStats.eaten;
 +	out[2] = BulkStats.acked;
@@ -1346,6 +1373,8 @@ diff -ruN a/iop/tcpip/tcpip-netman/src/ps2ip.c b/iop/tcpip/tcpip-netman/src/ps2i
 +	out[39] = BulkStats.t_rel;
 +	out[40] = BulkStats.t_ready;
 +	out[41] = RecvStats.idle_acks;
++	out[42] = RecvStats.overrun;
++	out[43] = SmapRxProbe(&out[44]);
 +	UNLOCK_TCPIP_CORE();
 +}
 +
@@ -1359,7 +1388,7 @@ diff -ruN a/iop/tcpip/tcpip-netman/src/ps2ip.c b/iop/tcpip/tcpip-netman/src/ps2i
 diff -ruN a/iop/tcpip/tcpip-netman/src/smap_direct.h b/iop/tcpip/tcpip-netman/src/smap_direct.h
 --- a/iop/tcpip/tcpip-netman/src/smap_direct.h
 +++ b/iop/tcpip/tcpip-netman/src/smap_direct.h
-@@ -0,0 +1,35 @@
+@@ -0,0 +1,37 @@
 +/* ps2-smbd's direct transmit and receive in our smap.irx (exports 4-11 of its smap table;
 +   patches/ps2sdk-smap-ztxdirect.patch) */
 +#ifndef SMAP_DIRECT_H
@@ -1379,6 +1408,7 @@ diff -ruN a/iop/tcpip/tcpip-netman/src/smap_direct.h b/iop/tcpip/tcpip-netman/sr
 +extern u32 *SmapProfInit(u32 (*clock)(void));
 +extern int SmapRxPollHdr(int (*eat)(const u32 *hdr, unsigned int len));
 +extern int SmapTxDirectBusy(void);
++extern u32 SmapRxProbe(u32 *word);
 +
 +#define smap_IMPORTS_start DECLARE_IMPORT_TABLE(smap, 1, 1)
 +#define smap_IMPORTS_end END_IMPORT_TABLE
@@ -1393,5 +1423,6 @@ diff -ruN a/iop/tcpip/tcpip-netman/src/smap_direct.h b/iop/tcpip/tcpip-netman/sr
 +#define I_SmapProfInit DECLARE_IMPORT(12, SmapProfInit)
 +#define I_SmapRxPollHdr DECLARE_IMPORT(13, SmapRxPollHdr)
 +#define I_SmapTxDirectBusy DECLARE_IMPORT(14, SmapTxDirectBusy)
++#define I_SmapRxProbe DECLARE_IMPORT(15, SmapRxProbe)
 +
 +#endif
