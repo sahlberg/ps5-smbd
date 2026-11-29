@@ -15,6 +15,10 @@ segment, every 16th after and the last; the window is the sink's room in whole s
 lwIP's window past the WRITE's end. A segment with no room yet waits in SMAP's buffer. lwIP's unread data is
 taken first, frames that acknowledge lwIP's own data go to lwIP whole, other frames to lwIP as usual, and lwIP's
 rcv_nxt is set to where the data ended. Null uploads from a PS2 slim: about 10.5 MB/s.
+The send builds the next segments while the SMAP's DMA (or the source's: struct bulk_source's busy()) runs,
+takes its ACKs in the SMAP's buffer (SmapRxPollHdr()), and lays its segments on the source's grid when the
+source has a table of their sums (sum(), grid_step): their data is then not summed. BULK_PROF (PS2_PROF=1):
+where its time goes, in the trace log.
 
 diff -ruN a/iop/tcpip/tcpip/Makefile b/iop/tcpip/tcpip/Makefile
 --- a/iop/tcpip/tcpip/Makefile
@@ -98,7 +102,7 @@ diff -ruN a/iop/tcpip/tcpip-netman/src/ps2ip.c b/iop/tcpip/tcpip-netman/src/ps2i
  #include "lwip/prot/dhcp.h"
  #include "lwip/netif.h"
  #include "lwip/dhcp.h"
-@@ -262,8 +265,1175 @@
+@@ -262,8 +265,1222 @@
  	pbuf_free(packet);
  }
  
@@ -132,7 +136,9 @@ diff -ruN a/iop/tcpip/tcpip-netman/src/ps2ip.c b/iop/tcpip/tcpip-netman/src/ps2i
 +	void (*release)(void *ctx, u32 offset);
 +	void *ctx;
 +	/* or NULL: the source's own work done between frames (ps2ips driving the hard drive without waiting); called
-+	   with no Tx DMA running (it may use DEV9's DMA), final 1 at the send's end: what it has started finished */
++	   with no Tx DMA running (it may use DEV9's DMA), final 1 at the send's end: what it has started finished;
++	   2: a segment waits for DEV9's DMA and the SMAP has room for it (the source takes the channel only if its
++	   data is running out) */
 +	void (*pump)(void *ctx, int final);
 +	/* or NULL: the sum of the data at offset, len bytes, precomputed (ps2ips' table of a file's segment sums, for
 +	   whole cells of the grid below): 1 with *sum (as ps2ip_chksum() gives it), 0 when not known */
@@ -140,6 +146,9 @@ diff -ruN a/iop/tcpip/tcpip-netman/src/ps2ip.c b/iop/tcpip/tcpip-netman/src/ps2i
 +	/* the grid the sums are for (grid_step 0: none): segments' data then starts and ends at offsets grid_first +
 +	   k * grid_step (grid_first < grid_step, a multiple of 4 from where the data lines up) where it can */
 +	u32 grid_step, grid_first;
++	/* or NULL: 1 while the source's own work has DEV9's DMA (the pump's step left running): the SMAP is then not
++	   touched (its DMA would wait on the lock this thread is to give back, and no DEV9 access during it) */
++	int (*busy)(void *ctx);
 +};
 +
 +static struct
@@ -172,13 +181,14 @@ diff -ruN a/iop/tcpip/tcpip-netman/src/ps2ip.c b/iop/tcpip/tcpip-netman/src/ps2i
 +}
 +
 +/* frames built and waiting for the driver, oldest at head; their payload is zeros past dirty[] */
-+static u8 BulkFrame[BULK_FRAMES][1520] __attribute__((aligned(64)));
++/* (1536: the SMAP's DMA takes a frame in whole 64-byte blocks, reading past its end) */
++static u8 BulkFrame[BULK_FRAMES][1536] __attribute__((aligned(64)));
 +static u16 BulkFrameLen[BULK_FRAMES], BulkFrameDirty[BULK_FRAMES];
-+/* or NULL: the frame's payload past its first 2 bytes lies there (the source's memory, 4-byte aligned), sent from
-+   there by the SMAP's DMA (SmapTxDirectSplit()) instead of copied: the headers and those 2 bytes, BULK_HEAD, from
-+   the frame buffer */
++/* or NULL: the frame's payload past its first 10 bytes lies there (the source's memory, 4-byte aligned), sent from
++   there by the SMAP's DMA (SmapTxDirectSplit()) instead of copied: the headers and those 10 bytes, BULK_HEAD (one
++   64-byte DMA block), from the frame buffer; the DMA reads up to 63 bytes past the body's end, which the source has */
 +static const u8 *BulkFrameBody[BULK_FRAMES];
-+#define BULK_HEAD		(BULK_HDRS + 2)
++#define BULK_HEAD		(BULK_HDRS + 10)
 +static int BulkHead, BulkCount;
 +
 +static struct
@@ -203,9 +213,15 @@ diff -ruN a/iop/tcpip/tcpip-netman/src/ps2ip.c b/iop/tcpip/tcpip-netman/src/ps2i
 +
 +static u32 BulkClockFn(void);
 +
++/* BULK_PROF (ps2-smbd's make ps2 PS2_PROF=1): the times above kept; else no clock is read (some 20 reads a
++   segment, with the SMAP driver's, about a tenth of the IOP's time) and they stay 0 */
++#ifndef BULK_PROF
++#define BULK_PROF 0
++#endif
++
 +static inline u32 BulkClock(void)
 +{
-+	return BulkTimer > 0 ? BulkClockFn() : 0;
++	return (BULK_PROF && BulkTimer > 0) ? BulkClockFn() : 0;
 +}
 +
 +/* the timer's counter register, read directly (GetTimerCounter() is a call into timrman): found by comparing */
@@ -249,10 +265,14 @@ diff -ruN a/iop/tcpip/tcpip-netman/src/ps2ip.c b/iop/tcpip/tcpip-netman/src/ps2i
 +	else
 +		BulkCounterFind();
 +	/* the SMAP driver times itself by the same clock */
-+	SmapProfTimes = SmapProfInit(BulkTimer > 0 ? BulkClockFn : NULL);
++	SmapProfTimes = SmapProfInit((BULK_PROF && BulkTimer > 0) ? BulkClockFn : NULL);
 +}
 +
-+#define BulkProf(field, t0) (BulkStats.field += (BulkClock() - (t0)) >> 4)
++#define BulkProf(field, t0)                                                \
++	do {                                                               \
++		if (BULK_PROF)                                             \
++			BulkStats.field += (BulkClock() - (t0)) >> 4;      \
++	} while (0)
 +
 +/* the last bulk send that failed, kept past its connection: ps2ip_bulk_stats() with out[0] 0xFA11 */
 +static u32 BulkFail[12];
@@ -423,6 +443,8 @@ diff -ruN a/iop/tcpip/tcpip-netman/src/ps2ip.c b/iop/tcpip/tcpip-netman/src/ps2i
 +/* the segment of len bytes at seq into frame buffer i: the stream's header bytes first, then zeros. The headers
 +   are there from BulkTemplate(): only the fields that change are written (halfwords: the frame is 64-byte
 +   aligned, these are at even offsets), and the checksums are the precomputed sums plus those halfwords. */
++static void RecvCopy(u8 *dst, const u8 *src, u32 n);
++
 +static void BulkBuild(int i, u32 seq, const u8 *hdr, u32 hdr_len, u32 len, u32 ack, u32 wnd, int last)
 +{
 +	u8 *f = BulkFrame[i], *ip = f + 14, *tcp = ip + 20, *d = tcp + 20;
@@ -440,22 +462,29 @@ diff -ruN a/iop/tcpip/tcpip-netman/src/ps2ip.c b/iop/tcpip/tcpip-netman/src/ps2i
 +		if (BulkFrameDirty[i] > n)
 +			memset(d + n, 0, BulkFrameDirty[i] - n);
 +		BulkFrameDirty[i] = (u16)n;
-+	} else if (n == 0 && len > 2 && (p0 = Bulk.src->get(Bulk.src->ctx, off - hdr_len, &avail0)) != NULL &&
++	} else if (n == 0 && len > BULK_HEAD - BULK_HDRS && (p0 = Bulk.src->get(Bulk.src->ctx, off - hdr_len, &avail0)) != NULL &&
 +	           avail0 >= len && ((mem_ptr_t)(p0 + 2) & 3) == 0) {
 +		/* the segment's data in one piece, lined up: not copied, only summed; the SMAP's DMA takes it from
-+		   where it lies (the segments' lengths line it up, the send loop) */
-+		d[0] = p0[0];
-+		d[1] = p0[1];
++		   where it lies (the segments' lengths line it up, the send loop), but for its first bytes, which make
++		   the head a whole DMA block */
++		u32 h;
++
++		for (h = 0; h < BULK_HEAD - BULK_HDRS; h += 2) {
++			d[h] = p0[h];
++			d[h + 1] = p0[h + 1];
++		}
 +		if (Bulk.src->sum != NULL && Bulk.src->sum(Bulk.src->ctx, off - hdr_len, len, &dsum))
 +			BulkStats.presummed++;	/* a whole cell of the source's grid: its sum from the source's table */
 +		else
 +			dsum = ps2ip_chksum(p0, (int)len);
-+		body = p0 + 2;
++		body = p0 + (BULK_HEAD - BULK_HDRS);
 +		BulkStats.zero_copy++;
 +	} else if (n < len) {
 +		/* the data from the source (BulkDataReady() found it there), copied and summed in one pass; a piece
-+		   that starts at an odd offset in the segment has its sum's bytes the other way round */
-+		u32 doff = off + n - hdr_len, need = len - n, done = 0;
++		   that starts at an odd offset in the segment has its sum's bytes the other way round. A whole cell of
++		   the source's table (in two of its buffers) is only copied: its sum is the table's */
++		u32 doff = off + n - hdr_len, need = len - n, done = 0, tsum = 0;
++		int presummed = n == 0 && Bulk.src->sum != NULL && Bulk.src->sum(Bulk.src->ctx, doff, len, &tsum);
 +
 +		while (need > 0) {
 +			u32 avail = 0, take, ps;
@@ -464,11 +493,19 @@ diff -ruN a/iop/tcpip/tcpip-netman/src/ps2ip.c b/iop/tcpip/tcpip-netman/src/ps2i
 +			if (p == NULL || avail == 0)
 +				break;	/* cannot be: checked before */
 +			take = LWIP_MIN(avail, need);
-+			ps = ps2ip_chksum_copy(d + n + done, p, (unsigned short)take);
-+			dsum += ((n + done) & 1) ? BulkHalf(ps) : ps;
++			if (presummed) {
++				RecvCopy(d + n + done, p, take);
++			} else {
++				ps = ps2ip_chksum_copy(d + n + done, p, (unsigned short)take);
++				dsum += ((n + done) & 1) ? BulkHalf(ps) : ps;
++			}
 +			done += take;
 +			doff += take;
 +			need -= take;
++		}
++		if (presummed) {
++			dsum = tsum;
++			BulkStats.presummed++;
 +		}
 +	}
 +	/* IP: length, id, checksum */
@@ -529,6 +566,12 @@ diff -ruN a/iop/tcpip/tcpip-netman/src/ps2ip.c b/iop/tcpip/tcpip-netman/src/ps2i
 +	return first + ((doff - first) / step + 1) * step - doff;
 +}
 +
++/* DEV9's DMA channel taken: the SMAP's Tx DMA still running, or the source's (the hard drive's step) */
++static inline int BulkDev9Busy(const struct bulk_source *src)
++{
++	return SmapTxDirectBusy() || (src != NULL && src->busy != NULL && src->busy(src->ctx));
++}
++
 +static int BulkDataReady(u32 seq, u32 len)
 +{
 +	u32 off = seq - Bulk.start, doff, need, avail = 0, more = 0;
@@ -551,7 +594,7 @@ diff -ruN a/iop/tcpip/tcpip-netman/src/ps2ip.c b/iop/tcpip/tcpip-netman/src/ps2i
 +	struct lwip_sock *sock;
 +	struct tcp_pcb *pcb;
 +	u32 mss, last_rto = 0, t_start, grid_step, last_it0 = 0;
-+	int waited, i, data_waited = 0, ready, stalled = 0;
++	int waited, i, data_waited = 0, ready, stalled = 0, fifo_full = 0;
 +
 +	/* lwIP's own sending on the connection first finished: its unacknowledged data is lwIP's to resend */
 +	for (waited = 0;; waited++) {
@@ -608,12 +651,16 @@ diff -ruN a/iop/tcpip/tcpip-netman/src/ps2ip.c b/iop/tcpip/tcpip-netman/src/ps2i
 +		/* the SMAP driver's thread leaves Rx to us during the send: the ACKs come in here (and the Tx DMA left
 +		   running is finished: DEV9's DMA channel is free for the source's pump). Not while that DMA still
 +		   runs: the next segments are built meanwhile (below), and Rx comes after it. */
-+		dma_busy = SmapTxDirectBusy();
++		dma_busy = BulkDev9Busy(src);
 +		polled = dma_busy ? -1 : SmapRxPollHdr(BulkAckEat);
 +		BulkProf(t_poll, it0);
 +		if (polled >= 0 && src != NULL && src->pump != NULL) {
 +			tp = BulkClock();
-+			src->pump(src->ctx, 0);	/* (only then: else our Tx DMA may still hold the channel) */
++			/* (only then: else our Tx DMA may still hold the channel). The SMAP's Tx buffer holds two frames,
++			   some 250 us of the line: a segment that waits for the hard drive's step (up to some 80 us of DEV9's
++			   one DMA channel) while the SMAP has room lets the line go idle; the drive's turn is when the SMAP
++			   is full, or nothing waits */
++			src->pump(src->ctx, (BulkCount > 0 && !fifo_full) ? 2 : 0);
 +			BulkProf(t_pump, tp);
 +		}
 +		una = Bulk.una;
@@ -707,11 +754,11 @@ diff -ruN a/iop/tcpip/tcpip-netman/src/ps2ip.c b/iop/tcpip/tcpip-netman/src/ps2i
 +			BulkStats.segs++;
 +			progress = 1;
 +			/* the SMAP's DMA done: the segment goes out first, the next ones are built while it moves */
-+			if (!SmapTxDirectBusy())
++			if (!BulkDev9Busy(src))
 +				break;
 +		}
 +		/* to the driver, in order: one segment, when the last one's DMA is done (the call would wait for it) */
-+		while (BulkCount > 0 && !SmapTxDirectBusy()) {
++		while (BulkCount > 0 && !BulkDev9Busy(src)) {
 +			void *frames[BULK_FRAMES];
 +			unsigned short lens[BULK_FRAMES];
 +			int n, k = 0;
@@ -731,8 +778,10 @@ diff -ruN a/iop/tcpip/tcpip-netman/src/ps2ip.c b/iop/tcpip/tcpip-netman/src/ps2i
 +				if (k < 0)
 +					BulkStats.nolink++;
 +				BulkStats.full++;
++				fifo_full = k == 0;
 +				break;
 +			}
++			fifo_full = 0;
 +			BulkHead = (BulkHead + k) % BULK_FRAMES;
 +			BulkCount -= k;
 +			progress = 1;
@@ -763,6 +812,8 @@ diff -ruN a/iop/tcpip/tcpip-netman/src/ps2ip.c b/iop/tcpip/tcpip-netman/src/ps2i
 +		BulkProf(t_idle, it0);
 +	}
 +	Bulk.active = 0;
++	while (src != NULL && src->busy != NULL && src->busy(src->ctx))
++		;	/* (the source's step over first: DEV9 is its till then) */
 +	SmapTxDirect(NULL, NULL, 0);	/* Tx is the SMAP driver's thread's again */
 +	if (src != NULL && src->pump != NULL)
 +		src->pump(src->ctx, 1);	/* (no Tx DMA running now) */
@@ -1201,7 +1252,7 @@ diff -ruN a/iop/tcpip/tcpip-netman/src/ps2ip.c b/iop/tcpip/tcpip-netman/src/ps2i
 +		memset(&BulkStats, 0, sizeof(BulkStats));
 +		memset(&RecvStats, 0, sizeof(RecvStats));
 +		if (SmapProfTimes != NULL)
-+			SmapProfInit(BulkTimer > 0 ? BulkClockFn : NULL);	/* the SMAP driver's timing too */
++			SmapProfInit((BULK_PROF && BulkTimer > 0) ? BulkClockFn : NULL);	/* the SMAP driver's timing too */
 +		Bulk.pcb = sock->conn->pcb.tcp;
 +		result = 0;
 +	}

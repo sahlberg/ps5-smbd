@@ -96,7 +96,8 @@ echo "ps2ips.irx ${PS2SDK_COMMIT:0:8} (BUFF_SIZE $PS2IPS_BUFF_SIZE) in $out_irx"
 # lwIP queues up to 4 segments per TCP_MSS of it, MEMP_NUM_TCP_SEG has to hold them). LWIP_SO_SNDTIMEO: ps2-smbd's
 # offload in ps2ips.irx sends its replies blocking, woken by each ACK, with a send timeout for a client that stops.
 # PS2IP_NM_FASTPATH: frames SMAP can DMA as they are, copy and checksum in one pass (patches/ps2sdk-zfast-lwip.patch)
-IOP_CFLAGS="-DTCP_SND_BUF=$((1460 * PS2IP_NM_SND_SEGS)) -DMEMP_NUM_TCP_SEG=$((4 * PS2IP_NM_SND_SEGS)) -DTCP_WND=$PS2IP_NM_TCP_WND -DPBUF_POOL_SIZE=$PS2IP_NM_POOL -DLWIP_SO_SNDTIMEO=1 -DPS2IP_NM_FASTPATH" \
+# BULK_PROF (make ps2 PS2_PROF=1): the bulk send's time profile (patches/ps2sdk-zgbulk-ps2ip-nm.patch), in the trace log
+IOP_CFLAGS="-DTCP_SND_BUF=$((1460 * PS2IP_NM_SND_SEGS)) -DMEMP_NUM_TCP_SEG=$((4 * PS2IP_NM_SND_SEGS)) -DTCP_WND=$PS2IP_NM_TCP_WND -DPBUF_POOL_SIZE=$PS2IP_NM_POOL -DLWIP_SO_SNDTIMEO=1 -DPS2IP_NM_FASTPATH -DBULK_PROF=${PS2_PROF:-0}" \
   make -C "$sdk/iop/tcpip/tcpip-netman" PS2SDKSRC="$sdk" >/dev/null
 nm_irx="$(find "$sdk/iop/tcpip/tcpip-netman" -name ps2ip-nm.irx | head -1)"
 [[ -n "$nm_irx" ]] || { echo "ps2ip-nm.irx not built" >&2; exit 1; }

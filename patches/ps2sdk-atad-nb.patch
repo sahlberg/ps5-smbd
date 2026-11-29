@@ -9,11 +9,13 @@ ps2-smbd's changes to the ATA driver (atad sources, built as ata_bd.irx with lwI
   never the drive's: hypothesis (not confirmed) that reading the drive's alternate status register during a UDMA
   transfer interrupted it, as a first version did; on a fat PS2 the IOP then hung a few commands into a long
   read. Without that read: 64 MiB at 54 MB/s, the data right.
+- ata_nb_step_start(), ata_nb_step_done() (exports 23, 24): a step with its DEV9 DMA left running, holding dev9's
+  DMA lock until it is seen done; the caller (ps2ips' pump) builds frames meanwhile and touches nothing on DEV9.
 
 diff -ruN a/iop/dev9/atad/include/atad.h b/iop/dev9/atad/include/atad.h
 --- a/iop/dev9/atad/include/atad.h
 +++ b/iop/dev9/atad/include/atad.h
-@@ -73,6 +73,10 @@
+@@ -73,6 +73,12 @@
  extern int sceAtaIdleImmediate(int device);
  
  extern int ata_device_sector_io64(int device, void *buf, u64 lba, u32 nsectors, int dir);
@@ -21,29 +23,35 @@ diff -ruN a/iop/dev9/atad/include/atad.h b/iop/dev9/atad/include/atad.h
 +extern int ata_nb_start(int device, u64 lba, u32 nsectors, int dir);
 +extern int ata_nb_step(void *buf, u32 max);
 +extern int ata_nb_finish(void);
++extern int ata_nb_step_start(void *buf, u32 max);
++extern int ata_nb_step_done(void);
  
  #define atad_IMPORTS_start DECLARE_IMPORT_TABLE(atad, 1, 3)
  #define atad_IMPORTS_end   END_IMPORT_TABLE
-@@ -93,6 +97,9 @@
+@@ -93,6 +99,11 @@
  #define I_sceAtaFlushCache                DECLARE_IMPORT(17, sceAtaFlushCache)
  #define I_sceAtaIdleImmediate             DECLARE_IMPORT(18, sceAtaIdleImmediate)
  #define I_ata_device_sector_io64          DECLARE_IMPORT(19, ata_device_sector_io64)
 +#define I_ata_nb_start                    DECLARE_IMPORT(20, ata_nb_start)
 +#define I_ata_nb_step                     DECLARE_IMPORT(21, ata_nb_step)
 +#define I_ata_nb_finish                   DECLARE_IMPORT(22, ata_nb_finish)
++#define I_ata_nb_step_start               DECLARE_IMPORT(23, ata_nb_step_start)
++#define I_ata_nb_step_done                DECLARE_IMPORT(24, ata_nb_step_done)
  
  // Backward-compatibility definitions
  #define ata_get_devinfo sceAtaInit
 diff -ruN a/iop/dev9/atad/src/exports.tab b/iop/dev9/atad/src/exports.tab
 --- a/iop/dev9/atad/src/exports.tab
 +++ b/iop/dev9/atad/src/exports.tab
-@@ -22,6 +22,9 @@
+@@ -22,6 +22,11 @@
  	DECLARE_EXPORT(sceAtaFlushCache)
  	DECLARE_EXPORT(sceAtaIdleImmediate)
  	DECLARE_EXPORT(ata_device_sector_io64)
 +/*20*/	DECLARE_EXPORT(ata_nb_start)	/* ps2-smbd */
 +	DECLARE_EXPORT(ata_nb_step)
 +	DECLARE_EXPORT(ata_nb_finish)
++	DECLARE_EXPORT(ata_nb_step_start)	/* 23 */
++	DECLARE_EXPORT(ata_nb_step_done)
  END_EXPORT_TABLE
  
  void _retonly() {}
@@ -66,6 +74,15 @@ diff -ruN a/iop/dev9/atad/src/imports.lst b/iop/dev9/atad/src/imports.lst
  stdio_IMPORTS_start
  I_printf
  stdio_IMPORTS_end
+@@ -35,6 +42,8 @@
+ I_Dev9RegisterPowerOffHandler
+ I_dev9RegisterPreDmaCb
+ I_dev9RegisterPostDmaCb
++I_SpdDmaLock
++I_SpdDmaUnlock
+ dev9_IMPORTS_end
+ #endif
+ 
 diff -ruN a/iop/dev9/atad/src/irx_imports.h b/iop/dev9/atad/src/irx_imports.h
 --- a/iop/dev9/atad/src/irx_imports.h
 +++ b/iop/dev9/atad/src/irx_imports.h
@@ -122,7 +139,7 @@ diff -ruN a/iop/dev9/atad/src/ps2atad.c b/iop/dev9/atad/src/ps2atad.c
  {
      USE_SPD_REGS;
      int res = 0, retries;
-@@ -1092,6 +1105,141 @@
+@@ -1092,6 +1105,214 @@
      return res;
  }
  
@@ -187,10 +204,30 @@ diff -ruN a/iop/dev9/atad/src/ps2atad.c b/iop/dev9/atad/src/ps2atad.c
 +    return (int)len;
 +}
 +
++/* ps2-smbd: a step's DEV9 DMA left running (ata_nb_step_start()): dev9's DMA lock held until ata_nb_step_done() */
++typedef struct {
++    volatile u32 madr, bcr, chcr;
++} ata_nb_dmac_t;
++#define ATA_NB_DMAC ((ata_nb_dmac_t *)0xbf801510)	/* DEV9's channel (dev9regs.h's DEV9_DMAC_BASE) */
++#define ATA_NB_CHCR_TR (1 << 24)
++static int ata_nb_dma_pending;
++
++static void ata_nb_dma_end(void)
++{
++    USE_SPD_REGS;
++
++    while (ATA_NB_DMAC->chcr & ATA_NB_CHCR_TR) {}
++    SPD_REG16(SPD_R_XFR_CTRL) &= ~0x80;	/* as ata_post_dma_cb() */
++    SpdDmaUnlock();
++    ata_nb_dma_pending = 0;
++}
++
 +static int ata_nb_end(int res)
 +{
 +    USE_SPD_REGS;
 +
++    if (ata_nb_dma_pending)
++        ata_nb_dma_end();
 +    CancelAlarm(&ata_alarm_cb, NULL);
 +    SpdSetLED(0);
 +    SPD_REG16(SPD_R_IF_CTRL) &= ~SPD_IF_DMA_ENABLE;
@@ -241,6 +278,57 @@ diff -ruN a/iop/dev9/atad/src/ps2atad.c b/iop/dev9/atad/src/ps2atad.c
 +    return (int)n;
 +}
 +
++/* Exports 23, 24 (ps2-smbd): ata_nb_step() with its DMA left running: ata_nb_step_start() starts moving up to max
++   of the sectors the drive has ready and returns how many (0: none ready, or a step still running; an
++   ATA_RES_ERR_* ends the command), ata_nb_step_done() 1 once that DMA is over (and the channel given back), 0
++   while it runs. Meanwhile the caller does other work but nothing on DEV9 (not even its registers): the channel
++   and dev9's DMA lock are the step's. */
++int ata_nb_step_start(void *buf, u32 max)
++{
++    USE_SPD_REGS;
++    u32 bits, n;
++    u16 dma_stat;
++
++    if (!ata_nb.active)
++        return ATA_RES_ERR_CMD;
++    if (ata_nb_dma_pending || ata_nb.left == 0 || max == 0)
++        return 0;
++    if (PollEventFlag(ata_evflg, ATA_EV_TIMEOUT, WEF_CLEAR | WEF_OR, &bits) == 0 && (bits & ATA_EV_TIMEOUT))
++        return ata_nb_end(ATA_RES_ERR_TIMEOUT);
++    /* (SPEED's registers only, as in ata_nb_step()) */
++    if ((dma_stat = SPD_REG16(0x38) & 0x1f) == 0) {
++        if (SPD_REG16(SPD_R_INTR_STAT) & 0x01)
++            return ata_nb_end((sceAtaGetError() & ATA_ERR_ICRC) ? ATA_RES_ERR_ICRC : ATA_RES_ERR_IO);
++        return 0;
++    }
++    n = dma_stat;
++    if (n > ata_nb.left)
++        n = ata_nb.left;
++    if (n > max)
++        n = max;
++    if (SpdDmaLock() < 0)
++        return ata_nb_end(ATA_RES_ERR_IO);
++    /* as SpdDmaTransfer() for device 0, with ata_pre_dma_cb() */
++    SPD_REG16(SPD_R_DMA_CTRL) = (SPD_REG16(SPD_R_REV_1) < 17) ? 0x04 : 0x06;
++    SPD_REG16(SPD_R_XFR_CTRL) |= 0x80;
++    ATA_NB_DMAC->madr = (u32)buf;
++    ATA_NB_DMAC->bcr  = ((n * 512) << 9) | 32;
++    ATA_NB_DMAC->chcr = (1 << 30) | ATA_NB_CHCR_TR | (1 << 9) | (ata_nb.dir & 1);
++    ata_nb_dma_pending = 1;
++    ata_nb.left -= n;
++    return (int)n;
++}
++
++int ata_nb_step_done(void)
++{
++    if (!ata_nb_dma_pending)
++        return 1;
++    if (ATA_NB_DMAC->chcr & ATA_NB_CHCR_TR)
++        return 0;
++    ata_nb_dma_end();
++    return 1;
++}
++
 +/* Export 22: 1 when the command has completed (the drive is free again), 0 not yet, or an ATA_RES_ERR_* */
 +int ata_nb_finish(void)
 +{
@@ -251,6 +339,8 @@ diff -ruN a/iop/dev9/atad/src/ps2atad.c b/iop/dev9/atad/src/ps2atad.c
 +
 +    if (!ata_nb.active)
 +        return ATA_RES_ERR_CMD;
++    if (ata_nb_dma_pending && !ata_nb_step_done())
++        return 0;	/* (its last step still moving) */
 +    if (PollEventFlag(ata_evflg, ATA_EV_TIMEOUT, WEF_CLEAR | WEF_OR, &bits) == 0 && (bits & ATA_EV_TIMEOUT))
 +        return ata_nb_end(ATA_RES_ERR_TIMEOUT);
 +    if (ata_nb.left > 0 || !(SPD_REG16(SPD_R_INTR_STAT) & 0x01) || (ata_hwport->r_status & ATA_STAT_BUSY))

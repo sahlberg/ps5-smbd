@@ -26,6 +26,10 @@ where the drive wants it (whole sectors from aligned memory) by the writer, whic
 - The RPC thread runs below the SMAP driver's (0x30, ps2sdk's 0x1e): above it, the CPU and the wire took
   turns. Its stack is 8 KiB (ps2sdk's 2 KiB): opening a file on a USB drive from it overran 2 KiB and hung
   the IOP.
+A file on the hard drive is read by the bulk send's pump (atad's non-blocking commands, a step's DMA left
+running, at most 8 sectors a call, the network first while data is read ahead); its table of segment sums
+(.NAME.smbdsum, made by the EE) is read in 32 KiB windows at a READ's start and looked up per segment.
+OFFLOAD_OP_RELEASE frees the buffers before the EE runs another program.
 Applies after the other ps2sdk-ps2ips-* patches.
 
 diff -ruN a/common/include/ps2ip_rpc.h b/common/include/ps2ip_rpc.h
@@ -195,7 +199,7 @@ diff -ruN a/iop/tcpip/tcpips/Makefile b/iop/tcpip/tcpips/Makefile
 diff -ruN a/iop/tcpip/tcpips/src/bulk_min.h b/iop/tcpip/tcpips/src/bulk_min.h
 --- a/iop/tcpip/tcpips/src/bulk_min.h
 +++ b/iop/tcpip/tcpips/src/bulk_min.h
-@@ -0,0 +1,52 @@
+@@ -0,0 +1,56 @@
 +/* ps2-smbd's bulk path in our ps2ip-nm.irx (exports 58, 59 of its ps2ip table; not in ps2sdk) */
 +#ifndef BULK_MIN_H
 +#define BULK_MIN_H
@@ -214,13 +218,17 @@ diff -ruN a/iop/tcpip/tcpips/src/bulk_min.h b/iop/tcpip/tcpips/src/bulk_min.h
 +	void (*release)(void *ctx, u32 offset);
 +	void *ctx;
 +	void (*pump)(void *ctx, int final);	/* or NULL: work done between frames, with no Tx DMA running (it may
-+						   use DEV9's DMA); final at the send's end: what it started finished */
++						   use DEV9's DMA); final 1 at the send's end: what it started finished;
++						   2: a segment waits for the channel and the SMAP has room (the source
++						   starts DMA only if its data is running out) */
 +	/* or NULL: the sum (as ps2ip_chksum() gives it) of the data at offset, len bytes: 1 when known (a whole cell
 +	   of the grid below, from the file's table of segment sums) */
 +	int (*sum)(void *ctx, u32 offset, u32 len, u32 *sum);
 +	/* the grid (grid_step 0: none): segments' data from offset grid_first + k * grid_step to the next where it
 +	   can (grid_first < grid_step, a multiple of 4 from where the data lines up) */
 +	u32 grid_step, grid_first;
++	/* or NULL: 1 while the source's own work has DEV9's DMA (the pump's step): the SMAP is not touched then */
++	int (*busy)(void *ctx);
 +};
 +/* hdr_len bytes of hdr, then data_len bytes of src: 0 acknowledged, -2 not started (nothing sent), -1 failed */
 +extern int ps2ip_bulk_send(int s, const void *hdr, u32 hdr_len, u32 data_len, const struct bulk_source *src);
@@ -363,7 +371,7 @@ diff -ruN a/iop/tcpip/tcpips/src/irx_imports.h b/iop/tcpip/tcpips/src/irx_import
 diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 --- a/iop/tcpip/tcpips/src/offload.c
 +++ b/iop/tcpip/tcpips/src/offload.c
-@@ -0,0 +1,2437 @@
+@@ -0,0 +1,2489 @@
 +/*
 + * ps2-smbd's SMB2 offload (not in ps2sdk). For a socket the EE has enabled, ps2ips reads the TCP stream
 + * itself and splits it into SMB2 PDUs (a 4-byte length, the 64-byte header, the command's fixed part).
@@ -568,6 +576,9 @@ diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 +static ata_nb_start_t AtaNbStart;
 +static ata_nb_step_t AtaNbStep;
 +static ata_nb_finish_t AtaNbFinish;
++/* a step with its DMA left running (exports 23, 24): the network goes on meanwhile (struct bulk_source's busy()) */
++static ata_nb_step_t AtaNbStepStart;
++static ata_nb_finish_t AtaNbStepDone;
 +
 +static int ata_nb_find(void)
 +{
@@ -584,6 +595,8 @@ diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 +	AtaNbStart = (ata_nb_start_t)exports[20];
 +	AtaNbStep = (ata_nb_step_t)exports[21];
 +	AtaNbFinish = (ata_nb_finish_t)exports[22];
++	AtaNbStepStart = (ata_nb_step_t)exports[23];
++	AtaNbStepDone = (ata_nb_finish_t)exports[24];
 +	return 0;
 +}
 +
@@ -805,6 +818,8 @@ diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 +	int active;
 +	struct ring_buf *b;
 +	u32 n, moved;		/* sectors */
++	int dma;		/* a step's DMA left running (AtaNbStepStart()), of dma_n sectors */
++	u32 dma_n;
 +} Pump;
 +
 +/* the drive sector of the file's offset off (whole sectors) and how many follow it in its fragment; -1 past them */
@@ -1009,11 +1024,29 @@ diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 +   600 us, longer than the SMAP's Tx FIFO lasts (about two frames): the line went idle */
 +#define PUMP_STEP_SECTORS	8
 +
-+static void RingPump(void *ctx, int final)
++/* buffers read ahead (RING_FULL, the reading's) below which the pump takes DEV9's DMA even while a segment waits */
++#define PUMP_URGENT_BUFS	2
++
++static int ring_ahead(void)
++{
++	int i, n = 0;
++
++	for (i = 0; i < RingCount; i++)
++		if (Ring[i].state == RING_FULL && Ring[i].gen == Reader.gen)
++			n++;
++	return n;
++}
++
++static void RingPump(void *ctx, int mode)
 +{
 +	u32 budget = PUMP_STEP_SECTORS;
++	int final = mode == 1;
 +
 +	(void)ctx;
++	/* the network wants DEV9's DMA now (a segment waits, the SMAP has room): no step's DMA started while the data
++	   read ahead lasts (a step that is over is still counted, a command still issued: no DMA in either) */
++	if (mode == 2 && ring_ahead() >= PUMP_URGENT_BUFS)
++		budget = 0;
 +	for (;;) {
 +		struct ring_buf *b = NULL;
 +		struct off_file *f;
@@ -1023,20 +1056,37 @@ diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 +		int i, r, intr;
 +
 +		if (Pump.active) {
++			if (Pump.dma) {
++				/* the step left running: over by now, mostly (the send asks busy() first) */
++				if (!AtaNbStepDone()) {
++					if (!final)
++						return;
++					continue;
++				}
++				Pump.dma = 0;
++				Pump.moved += Pump.dma_n;
++			}
 +			if (Pump.moved < Pump.n) {
 +				if (budget == 0 && !final)
 +					return;	/* the network first; more at the next call */
-+				r = AtaNbStep(Pump.b->data + Pump.moved * 512, final ? 31 : MIN(31, budget));
++				r = AtaNbStepStart(Pump.b->data + Pump.moved * 512, final ? 31 : MIN(31, budget));
 +				if (r < 0) {
 +					Pump.active = 0;	/* (atad has ended the command) */
 +					Pump.moved = Pump.n;
 +					pump_done(0);
 +					return;
 +				}
-+				Pump.moved += (u32)r;
++				if (r == 0) {
++					if (!final)
++						return;	/* nothing ready: the network meanwhile */
++					continue;
++				}
++				/* its DMA runs while the send builds the next segments; DEV9 is the step's till it is over */
++				Pump.dma = 1;
++				Pump.dma_n = (u32)r;
 +				budget -= MIN(budget, (u32)r);
-+				if (r == 0 && !final)
-+					return;	/* nothing ready: the network meanwhile */
++				if (!final)
++					return;
 +				continue;
 +			}
 +			r = AtaNbFinish();
@@ -1088,6 +1138,13 @@ diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 +		Pump.n = (u32)r;
 +		Pump.moved = 0;
 +	}
++}
++
++/* the bulk send's (struct bulk_source): 1 while the pump's step has DEV9's DMA (the send leaves the SMAP alone) */
++static int RingBusy(void *ctx)
++{
++	(void)ctx;
++	return Pump.dma && !AtaNbStepDone();
 +}
 +
 +/* a smbd-ram* file's data: a 64 KiB pattern over and over, lined up as the ring's would be */
@@ -1974,6 +2031,7 @@ diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 +		src.release = RingRelease;
 +		src.ctx = &src_req;
 +		src.pump = f->nfrags > 0 ? RingPump : NULL;
++		src.busy = f->nfrags > 0 ? RingBusy : NULL;
 +		/* the file's table of segment sums, its part for this READ in memory: the segments on its grid */
 +		src.sum = NULL;
 +		src.grid_step = src.grid_first = 0;
@@ -1997,6 +2055,7 @@ diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 +			src.get = RamGet;
 +			src.release = RamRelease;
 +			src.pump = NULL;
++			src.busy = NULL;
 +		}
 +		r = ps2ip_bulk_send(s, out_buf, NB_HDR + SMB2_HDR + 16, length, &src);
 +		if (r != -2) {
@@ -2702,7 +2761,8 @@ diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 +					f->ram = 0;
 +					if (base[0] == 's' && base[1] == 'm' && base[2] == 'b' && base[3] == 'd' && base[4] == '-' &&
 +					    base[5] == 'r' && base[6] == 'a' && base[7] == 'm') {
-+						if (RamPattern == NULL && (RamPattern = AllocSysMemory(0, RAM_PATTERN, NULL)) != NULL)
++						/* (64 bytes more: the SMAP's DMA reads up to 63 past a segment) */
++						if (RamPattern == NULL && (RamPattern = AllocSysMemory(0, RAM_PATTERN + 64, NULL)) != NULL)
 +							for (i = 0; i < RAM_PATTERN; i++)
 +								RamPattern[i] = (u8)(i * 7 + (i >> 8));
 +						f->ram = RamPattern != NULL;

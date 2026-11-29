@@ -52,7 +52,7 @@ Build options besides the address:
   window is 12 segments, what the adapter's receive buffer holds. Made for one client on one connection:
   one IOP thread answers the READs of all connections, so while it waits for a slow drive the others wait too.
   On the fat PS2's hard drive (exFAT `ata0`) the sending drives the drive itself between frames, without
-  waiting (`patches/ps2sdk-atad-nb.patch`): about 5.3 MB/s, and about 7.2 MB/s for a large file that has a table
+  waiting (`patches/ps2sdk-atad-nb.patch`): about 5.3 MB/s, and about 8.3 MB/s for a large file that has a table
   of its segments' checksums. The table (`.NAME.smbdsum` beside the file, hidden from listings) is made in the
   background once no file is open, for files of 32 MiB or more on `ata0` that are read or written (DVD images);
   the IOP then sends their data without summing it. Writing to the file drops its table, and closing it makes
@@ -68,6 +68,8 @@ Build options besides the address:
   read in 32, 128 and 256 KiB requests, and what a thread switch and the like cost; `smbd-bench-nb*` also reads it
   through its sectors with the ATA driver's non-blocking steps, leaving a trail in `usb0:/smbd-bench-log.txt`);
   reading the file (1 KiB or more) gives the results.
+- `PS2_PROF=1` (with `PS2_OFFLOAD`): where the IOP's sending of a READ spends its time, in the trace log after
+  each file (reading the clock costs the IOP some of that time).
 - `PS2_NOHDD=1` leaves out the hard drive's drivers (in PCSX2 without a drive image they wait a minute),
   `PS2_LOGFILE=usb0:/smbd-log.txt` writes the log to a file.
 

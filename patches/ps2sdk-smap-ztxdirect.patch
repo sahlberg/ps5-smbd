@@ -11,6 +11,12 @@ ps2-smbd's changes to the SMAP driver (built from ps2sdk's source with lwIP on t
 - SmapDirectBegin() (6) and SmapRxDirectNext/Read/Done/Pass() (7-10): ps2ip-nm's bulk receive takes received
   frames itself, a frame's headers by PIO and any part of it by DMA (where the destination lines up with the
   frame's place in Rx) or PIO, freed or handed to the stack as the driver's thread would.
+- SmapProfInit() (12): the timing of the direct paths by the caller's clock (ps2-smbd's PS2_PROF=1 builds).
+  SmapRxPollHdr() (13): SmapRxPoll() whose frames' headers go to a callback in place (a bulk send's ACKs, no
+  pbuf). SmapTxDirectBusy() (14): its Tx DMA still running.
+- A frame's body goes by DMA in whole blocks (up to 63 bytes read past its end, from memory the sender has; the
+  space each frame takes kept per BD), a head of whole blocks by a DMA of its own; frames under 256 bytes (ACKs)
+  by hand, so that no DMA is left holding dev9's lock while the bulk receive moves its data out of Rx by DMA.
 
 diff -ruN a/iop/network/smap/src/exports.tab b/iop/network/smap/src/exports.tab
 --- a/iop/network/smap/src/exports.tab
@@ -74,7 +80,7 @@ diff -ruN a/iop/network/smap/src/include/main.h b/iop/network/smap/src/include/m
 diff -ruN a/iop/network/smap/src/include/xfer.h b/iop/network/smap/src/include/xfer.h
 --- a/iop/network/smap/src/include/xfer.h
 +++ b/iop/network/smap/src/include/xfer.h
-@@ -6,5 +6,30 @@
+@@ -6,5 +6,32 @@
  
  extern int HandleRxIntr(struct SmapDriverData *SmapDrivPrivData);
  extern int HandleTxReqs(struct SmapDriverData *SmapDrivPrivData);
@@ -87,6 +93,8 @@ diff -ruN a/iop/network/smap/src/include/xfer.h b/iop/network/smap/src/include/x
 +extern int SmapTxFinish(struct SmapDriverData *SmapDrivPrivData);
 +/* ps2-smbd: 1 while the Tx DMA SmapTxStart() left is still moving the frame (the DMAC's channel, no DEV9 access) */
 +extern int SmapTxRunning(void);
++/* ps2-smbd: the Tx buffer space each BD's frame took (a frame by DMA takes whole blocks: more than its length) */
++extern u16 SmapTxUsed[64];	/* SMAP_BD_MAX_ENTRY (smapregs.h) */
 +/* ps2-smbd: where SmapTxDirect*() and SmapRxPoll() spend their time, in 16-cycle units of the IOP clock whose
 +   clock SmapProfInit() was given (SMAP_PROF_*); no clock, no timing */
 +enum { SMAP_PROF_FIN_DMA, SMAP_PROF_FIN_PIO, SMAP_PROF_TX_INTR, SMAP_PROF_TX_REQS, SMAP_PROF_TX_START,
@@ -108,7 +116,17 @@ diff -ruN a/iop/network/smap/src/include/xfer.h b/iop/network/smap/src/include/x
 diff -ruN a/iop/network/smap/src/smap.c b/iop/network/smap/src/smap.c
 --- a/iop/network/smap/src/smap.c
 +++ b/iop/network/smap/src/smap.c
-@@ -470,6 +470,252 @@
+@@ -439,7 +439,8 @@
+             break;
+ 
+         result++;
+-        SmapDrivPrivData->TxBufferSpaceAvailable += (tx_bd[SmapDrivPrivData->TxDNVBDIndex & (SMAP_BD_MAX_ENTRY - 1)].length + 3) & ~3;
++        /* ps2-smbd: the space the frame took (SmapTxUsed[]: whole DMA blocks may be more than its length) */
++        SmapDrivPrivData->TxBufferSpaceAvailable += SmapTxUsed[SmapDrivPrivData->TxDNVBDIndex & (SMAP_BD_MAX_ENTRY - 1)];
+         SmapDrivPrivData->TxDNVBDIndex++;
+         SmapDrivPrivData->NumPacketsInTx--;
+     }
+@@ -470,6 +471,260 @@
  }
  
  #ifdef SMAP_RX_PACKETS_POLLING_MODE
@@ -339,7 +357,11 @@ diff -ruN a/iop/network/smap/src/smap.c b/iop/network/smap/src/smap.c
 +
 +void SmapRxDirectRead(unsigned int off, void *dst, unsigned int len)
 +{
++    volatile u8 *emac3_regbase = SmapDriverData.emac3_regbase;
++
 +    SmapRxLock();
++    if (SmapTxFinish(&SmapDriverData))	/* (a Tx DMA left running: the channel and its lock for Rx's DMA) */
++        SMAP_EMAC3_SET32(SMAP_R_EMAC3_TxMODE0, SMAP_E3_TX_GNP_0);
 +    SmapRxRead(&SmapDriverData, off, dst, len);
 +    SmapTxBusy = 0;
 +}
@@ -353,7 +375,11 @@ diff -ruN a/iop/network/smap/src/smap.c b/iop/network/smap/src/smap.c
 +
 +void SmapRxDirectPass(void)
 +{
++    volatile u8 *emac3_regbase = SmapDriverData.emac3_regbase;
++
 +    SmapRxLock();
++    if (SmapTxFinish(&SmapDriverData))	/* (as SmapRxDirectRead()) */
++        SMAP_EMAC3_SET32(SMAP_R_EMAC3_TxMODE0, SMAP_E3_TX_GNP_0);
 +    SmapRxPass(&SmapDriverData);
 +    SmapTxBusy = 0;
 +}
@@ -361,7 +387,7 @@ diff -ruN a/iop/network/smap/src/smap.c b/iop/network/smap/src/smap.c
  static unsigned int RxIntrPollingTimerCB(struct SmapDriverData *SmapDrivPrivData)
  {
      iSetEventFlag(SmapDrivPrivData->Dev9IntrEventFlag, SMAP_EVENT_INTR);
-@@ -557,7 +803,14 @@
+@@ -557,7 +812,14 @@
                      }
                      if (IntrReg & SMAP_INTR_RXEND) {
                          SMAP_REG16(SMAP_R_INTR_CLR) = SMAP_INTR_RXEND;
@@ -377,7 +403,7 @@ diff -ruN a/iop/network/smap/src/smap.c b/iop/network/smap/src/smap.c
                      }
                      if (IntrReg & SMAP_INTR_RXDNV) {
                          SMAP_REG16(SMAP_R_INTR_CLR) = SMAP_INTR_RXDNV;
-@@ -568,18 +821,43 @@
+@@ -568,18 +830,43 @@
                      }
                      if (IntrReg & SMAP_INTR_TXDNV) {
                          SMAP_REG16(SMAP_R_INTR_CLR) = SMAP_INTR_TXDNV;
@@ -427,7 +453,7 @@ diff -ruN a/iop/network/smap/src/smap.c b/iop/network/smap/src/smap.c
  #ifdef SMAP_RX_PACKETS_POLLING_MODE
              SpdIntrEnable(SMAP_INTR_EMAC3 | SMAP_INTR_RXDNV);
  
-@@ -600,11 +878,7 @@
+@@ -600,11 +887,7 @@
              SpdIntrEnable(DEV9_SMAP_INTR_MASK2);
  #endif
  
@@ -440,7 +466,7 @@ diff -ruN a/iop/network/smap/src/smap.c b/iop/network/smap/src/smap.c
  
              // Do the link check, only if there has not been any incoming traffic in a while.
              if (PacketCount) {
-@@ -1627,7 +1901,7 @@
+@@ -1627,7 +1910,7 @@
  
      SMAP_EMAC3_SET32(SMAP_R_EMAC3_INTER_FRAME_GAP, 4);
      // Tx threshold, (12+1)*64=832.
@@ -469,7 +495,7 @@ diff -ruN a/iop/network/smap/src/xfer.c b/iop/network/smap/src/xfer.c
  static inline void CopyToFIFO(volatile u8 *smap_regbase, const void *buffer, unsigned int length)
  {
      int i, result;
-@@ -210,6 +213,250 @@
+@@ -210,6 +213,270 @@
      return NumPacketsReceived;
  }
  
@@ -487,6 +513,7 @@ diff -ruN a/iop/network/smap/src/xfer.c b/iop/network/smap/src/xfer.c
 +} SmapTxDma;
 +
 +u32 SmapProf[SMAP_PROF_N];
++u16 SmapTxUsed[64];
 +u32 (*SmapProfClockFn)(void);
 +
 +int SmapTxStart(struct SmapDriverData *SmapDrivPrivData, const void *frame, unsigned int length)
@@ -503,15 +530,23 @@ diff -ruN a/iop/network/smap/src/xfer.c b/iop/network/smap/src/xfer.c
 +    USE_SPD_REGS;
 +    volatile iop_dmac_chan_t *dev9_chan = (iop_dmac_chan_t *)DEV9_DMAC_BASE;
 +    volatile u8 *smap_regbase           = SmapDrivPrivData->smap_regbase;
-+    unsigned int SizeRounded, blocks;
++    unsigned int used, blocks, i;
 +    int intr;
 +
 +    if (SmapTxDma.pending || SmapDrivPrivData->NumPacketsInTx >= SMAP_BD_MAX_ENTRY - 1)
 +        return -1;
-+    SizeRounded = (length + 3) & ~3;
-+    if (SmapDrivPrivData->TxBufferSpaceAvailable < SizeRounded)
++    /* the body by DMA in whole blocks: up to 63 bytes past its end go into the Tx buffer too, after the frame's end
++       (its BD's length), from memory the source has there (ps2ip-nm's frame buffers, ps2ips' buffers are that much
++       longer); no tail written by hand (some 5 us) */
++    blocks = (length - head_len + 63) >> 6;
++    /* a small frame (an ACK) all by hand, as before: no DMA, so no lock left held. The bulk receive moves its
++       data out of Rx by DMA between its ACKs; an ACK's DMA left running held the lock it then waited for (the
++       IOP hung in an upload) */
++    if (length - head_len < 256)
++        blocks = 0;
++    used = blocks ? head_len + (blocks << 6) : (length + 3) & ~3;
++    if (SmapDrivPrivData->TxBufferSpaceAvailable < used)
 +        return -1;
-+    blocks = (length - head_len) >> 6;
 +    if (blocks > 0 && SpdDmaLock() < 0)
 +        return -1;
 +    /* the FIFO space and the BD are the frame's from now; it counts as sent (NumPacketsInTx) when finished */
@@ -521,18 +556,29 @@ diff -ruN a/iop/network/smap/src/xfer.c b/iop/network/smap/src/xfer.c
 +    SmapTxDma.head_len   = head_len;
 +    SmapTxDma.bd_pointer = SMAP_REG16(SMAP_R_TXFIFO_WR_PTR) + SMAP_TX_BASE;
 +    SmapTxDma.bd_index   = SmapDrivPrivData->TxBDIndex++;
-+    SmapDrivPrivData->TxBufferSpaceAvailable -= SizeRounded;
++    SmapTxUsed[SmapTxDma.bd_index % SMAP_BD_MAX_ENTRY] = (u16)used;
++    SmapDrivPrivData->TxBufferSpaceAvailable -= used;
 +    SmapTxDma.dma_length = blocks << 6;
-+    {
-+        unsigned int i;
-+
-+        /* the head first: the FIFO is filled in order, the DMA goes on from where the head ends */
++    if (blocks > 0)
++        SPD_REG16(SPD_R_DMA_CTRL) = (SPD_REG16(SPD_R_REV_1) < 17) ? (1 & 0x03) | 0x04 : 1 | 0x06;
++    /* the head first (the FIFO is filled in order, the body's DMA goes on from where it ends): whole blocks of it
++       by a DMA of their own, waited for (some 3 us; 16 words by hand took some 9 us), else by hand */
++    if (blocks > 0 && head_len != 0 && (head_len & 63) == 0) {
++        SMAP_REG16(SMAP_R_TXFIFO_SIZE) = head_len >> 6;
++        SMAP_REG8(SMAP_R_TXFIFO_CTRL)  = SMAP_TXFIFO_DMAEN;
++        dev9_chan->madr                = (u32)head;
++        CpuSuspendIntr(&intr);
++        dev9_chan->bcr  = (head_len >> 6) << 16 | 0x10;
++        dev9_chan->chcr = DMAC_CHCR_30 | DMAC_CHCR_TR | DMAC_CHCR_CO | (DMAC_FROM_MEM & DMAC_CHCR_DR);
++        CpuResumeIntr(intr);
++        while (dev9_chan->chcr & DMAC_CHCR_TR) {}
++        while (SMAP_REG8(SMAP_R_TXFIFO_CTRL) & SMAP_TXFIFO_DMAEN) {}
++    } else {
 +        for (i = 0; i < head_len; i += 4)
 +            SMAP_REG32(SMAP_R_TXFIFO_DATA) = *(const u32 *)((const u8 *)head + i);
 +    }
 +    if (blocks == 0)
 +        return 0;
-+    SPD_REG16(SPD_R_DMA_CTRL)      = (SPD_REG16(SPD_R_REV_1) < 17) ? (1 & 0x03) | 0x04 : 1 | 0x06;
 +    SMAP_REG16(SMAP_R_TXFIFO_SIZE) = blocks;	/* as Dev9PreDmaCbHandler() */
 +    SMAP_REG8(SMAP_R_TXFIFO_CTRL)  = SMAP_TXFIFO_DMAEN;
 +    dev9_chan->madr                = (u32)body;
@@ -720,7 +766,7 @@ diff -ruN a/iop/network/smap/src/xfer.c b/iop/network/smap/src/xfer.c
  int HandleTxReqs(struct SmapDriverData *SmapDrivPrivData)
  {
      int result;
-@@ -228,16 +475,19 @@
+@@ -228,16 +495,19 @@
  
          data = NULL;
          if ((length = SMAPCommonTxPacketNext(SmapDrivPrivData, &data, &pbuf)) < 1) {
@@ -740,3 +786,11 @@ diff -ruN a/iop/network/smap/src/xfer.c b/iop/network/smap/src/xfer.c
              return result; // Out of FIFO space
          }
  
+@@ -263,6 +533,7 @@
+         BD_ptr->pointer                    = BD_data_ptr;
+         SMAP_REG8(SMAP_R_TXFIFO_FRAME_INC) = 0;
+         BD_ptr->ctrl_stat                  = SMAP_BD_TX_READY | SMAP_BD_TX_GENFCS | SMAP_BD_TX_GENPAD;
++        SmapTxUsed[SmapDrivPrivData->TxBDIndex % SMAP_BD_MAX_ENTRY] = (u16)SizeRounded;
+         SmapDrivPrivData->TxBDIndex++;
+         SmapDrivPrivData->NumPacketsInTx++;
+         SmapDrivPrivData->TxBufferSpaceAvailable -= SizeRounded;

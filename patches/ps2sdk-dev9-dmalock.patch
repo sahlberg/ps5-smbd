@@ -3,6 +3,9 @@ exports 16 SpdDmaLock() and 17 SpdDmaUnlock() take and give back the lock SpdDma
 transfer. Our smap.irx programs its Tx DMA itself and leaves it running while it builds the next frame
 (patches/ps2sdk-smap-ztxdirect.patch); it holds the lock meanwhile, so that the hard drive's ATA DMA, which
 uses the same channel, waits for it. The existing exports keep their numbers.
+The lock is a count of its holder and waiters, the semaphore used only when someone waits: taken and given back
+with interrupts off for a moment (some 1 us) instead of WaitSema() and SignalSema() (some 5 us), for each frame
+SMAP sends by DMA and each step of the hard drive's.
 
 diff -ruN a/iop/dev9/dev9/include/dev9.h b/iop/dev9/dev9/include/dev9.h
 --- a/iop/dev9/dev9/include/dev9.h
@@ -43,7 +46,53 @@ diff -ruN a/iop/dev9/dev9/src/exports.tab b/iop/dev9/dev9/src/exports.tab
 diff -ruN a/iop/dev9/dev9/src/ps2dev9.c b/iop/dev9/dev9/src/ps2dev9.c
 --- a/iop/dev9/dev9/src/ps2dev9.c
 +++ b/iop/dev9/dev9/src/ps2dev9.c
-@@ -489,6 +489,19 @@
+@@ -55,6 +55,31 @@
+ static int using_aif = 0;    /* 1 if using AIF on a T10K */
+ 
+ static int dma_lock_sem; /* used to arbitrate DMA */
++/* ps2-smbd: the DMA lock's holder and its waiters; the semaphore (count 0) only when there are waiters: taken and
++   given back without one (interrupts off for a moment, some 1 us) instead of WaitSema()+SignalSema() (some 5 us),
++   for each frame SMAP sends by DMA and each step of the hard drive's */
++static volatile int dma_lock_users;
++
++static int dma_lock_take(void)
++{
++    int intr, first;
++
++    CpuSuspendIntr(&intr);
++    first = ++dma_lock_users == 1;
++    CpuResumeIntr(intr);
++    return first ? 0 : WaitSema(dma_lock_sem);
++}
++
++static void dma_lock_give(void)
++{
++    int intr, waiting;
++
++    CpuSuspendIntr(&intr);
++    waiting = --dma_lock_users > 0;
++    CpuResumeIntr(intr);
++    if (waiting)
++        SignalSema(dma_lock_sem);	/* to the next */
++}
+ 
+ enum PC_CARD_TYPE {
+     PC_CARD_TYPE_NONE = 0,
+@@ -443,7 +468,7 @@
+             return -1;
+     }
+ 
+-    if ((res = WaitSema(dma_lock_sem)) < 0)
++    if ((res = dma_lock_take()) < 0)
+         return res;
+ 
+     switch (device) {
+@@ -485,10 +510,23 @@
+     if (dev9_postdma_cbs[device])
+         dev9_postdma_cbs[device](bcr, dir);
+ 
+-    SignalSema(dma_lock_sem);
++    dma_lock_give();
      return 0;
  }
  
@@ -51,15 +100,26 @@ diff -ruN a/iop/dev9/dev9/src/ps2dev9.c b/iop/dev9/dev9/src/ps2dev9.c
 +   DMA left running while the next frame is built). 0, or WaitSema()'s error */
 +int SpdDmaLock(void)
 +{
-+    return WaitSema(dma_lock_sem);
++    return dma_lock_take();
 +}
 +
 +/* Export 17 (ps2-smbd) */
 +void SpdDmaUnlock(void)
 +{
-+    SignalSema(dma_lock_sem);
++    dma_lock_give();
 +}
 +
  static int read_eeprom_data(void)
  {
      USE_SPD_REGS;
+@@ -645,8 +683,8 @@
+     int i, flags;
+ 
+     sema.attr    = sema_attr;
+-    sema.initial = 1;
+-    sema.max     = 1;
++    sema.initial = 0;	/* ps2-smbd: given only to a waiter (dma_lock_give()) */
++    sema.max     = 16;
+     if ((dma_lock_sem = CreateSema(&sema)) < 0)
+         return -1;
+ 
