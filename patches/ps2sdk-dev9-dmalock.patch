@@ -1,0 +1,65 @@
+ps2-smbd's change to the DEV9 driver (built from ps2sdk's source with lwIP on the IOP, tools/build-ps2ip.sh):
+exports 16 SpdDmaLock() and 17 SpdDmaUnlock() take and give back the lock SpdDmaTransfer() takes around a DMA
+transfer. Our smap.irx programs its Tx DMA itself and leaves it running while it builds the next frame
+(patches/ps2sdk-smap-ztxdirect.patch); it holds the lock meanwhile, so that the hard drive's ATA DMA, which
+uses the same channel, waits for it. The existing exports keep their numbers.
+
+diff -ruN a/iop/dev9/dev9/include/dev9.h b/iop/dev9/dev9/include/dev9.h
+--- a/iop/dev9/dev9/include/dev9.h
++++ b/iop/dev9/dev9/include/dev9.h
+@@ -28,6 +28,10 @@
+ extern void SpdRegisterIntrHandler(int intr, dev9_intr_cb_t cb);
+ 
+ extern int SpdDmaTransfer(int ctrl, void *buf, int bcr, int dir);
++/* ps2-smbd: the DEV9 DMA channel taken (waiting for it) and given back, for a transfer programmed by the caller
++   itself, around which SpdDmaTransfer() waits */
++extern int SpdDmaLock(void);
++extern void SpdDmaUnlock(void);
+ 
+ extern void Dev9CardStop(void);
+ extern void SpdIntrEnable(int mask);
+@@ -60,6 +64,8 @@
+ #define I_dev9RegisterPostDmaCb       DECLARE_IMPORT(13, dev9RegisterPostDmaCb)
+ #define I_dev9ControlPIO3             DECLARE_IMPORT(14, dev9ControlPIO3)
+ #define I_dev9LED2Ctl                 DECLARE_IMPORT(15, dev9LED2Ctl)
++#define I_SpdDmaLock                  DECLARE_IMPORT(16, SpdDmaLock)
++#define I_SpdDmaUnlock                DECLARE_IMPORT(17, SpdDmaUnlock)
+ 
+ // Backwards-compatibility defines
+ 
+diff -ruN a/iop/dev9/dev9/src/exports.tab b/iop/dev9/dev9/src/exports.tab
+--- a/iop/dev9/dev9/src/exports.tab
++++ b/iop/dev9/dev9/src/exports.tab
+@@ -17,6 +17,9 @@
+ 	DECLARE_EXPORT(dev9RegisterPostDmaCb)
+ 	DECLARE_EXPORT(dev9ControlPIO3)
+ 	DECLARE_EXPORT(dev9LED2Ctl)
++	/* 16: ps2-smbd's */
++	DECLARE_EXPORT(SpdDmaLock)
++	DECLARE_EXPORT(SpdDmaUnlock)
+ END_EXPORT_TABLE
+ 
+ #ifdef DEV9_ENABLE_AIF
+diff -ruN a/iop/dev9/dev9/src/ps2dev9.c b/iop/dev9/dev9/src/ps2dev9.c
+--- a/iop/dev9/dev9/src/ps2dev9.c
++++ b/iop/dev9/dev9/src/ps2dev9.c
+@@ -489,6 +489,19 @@
+     return 0;
+ }
+ 
++/* Export 16 (ps2-smbd): the DMA channel, for a transfer the caller programs and waits for itself (SMAP's Tx
++   DMA left running while the next frame is built). 0, or WaitSema()'s error */
++int SpdDmaLock(void)
++{
++    return WaitSema(dma_lock_sem);
++}
++
++/* Export 17 (ps2-smbd) */
++void SpdDmaUnlock(void)
++{
++    SignalSema(dma_lock_sem);
++}
++
+ static int read_eeprom_data(void)
+ {
+     USE_SPD_REGS;

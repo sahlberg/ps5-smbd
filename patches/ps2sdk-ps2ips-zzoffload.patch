@@ -5,8 +5,10 @@ TreeId and the file's iomanX fd, or zeros) are answered on the IOP and never rea
 goes to the EE unchanged (iop/tcpip/tcpips/src/offload.c). Zeros go out by ps2ip-nm's bulk path
 (ps2ip_bulk_send(), patches/ps2sdk-zgbulk-ps2ip-nm.patch). A file registered with its path (read-only) is
 read ahead by a reader thread, with an fd of its own, into a ring of 32 KiB buffers, past the READ while
-buffers are free; the bulk path sends from the ring and gives back what is acknowledged. Other files' data
-goes through lwIP's send(). A WRITE or SET_INFO passing to the EE drops what was read ahead.
+buffers are free; the bulk path sends from the ring and gives back what is acknowledged. Data that is neither
+there nor on its way starts the reading over at it, from a 4 KiB boundary (whole sectors, which the hard
+drive reads by DMA into aligned memory). Other files' data goes through lwIP's send(). A WRITE or SET_INFO
+passing to the EE drops what was read ahead.
 - select() advances such sockets and reports them readable only for bytes meant for the EE.
 - "Nothing now" reaches the EE's recv() as EAGAIN (the ps2ips glue made every failure ENFILE).
 - A connection the offload found reset keeps reporting ECONNRESET through getsockopt(SO_ERROR): lwIP hands
@@ -260,7 +262,7 @@ diff -ruN a/iop/tcpip/tcpips/src/irx_imports.h b/iop/tcpip/tcpips/src/irx_import
 diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 --- a/iop/tcpip/tcpips/src/offload.c
 +++ b/iop/tcpip/tcpips/src/offload.c
-@@ -0,0 +1,984 @@
+@@ -0,0 +1,994 @@
 +/*
 + * ps2-smbd's SMB2 offload (not in ps2sdk). For a socket the EE has enabled, ps2ips reads the TCP stream
 + * itself and splits it into SMB2 PDUs (a 4-byte length, the 64-byte header, the command's fixed part).
@@ -417,6 +419,7 @@ diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 +#define RING_BUF_SIZE		(32 * 1024)
 +#define RING_BUFS		8			/* fewer when the IOP has not the memory */
 +#define RING_RESERVE		(128 * 1024)		/* IOP memory left to the others */
++#define RING_ALIGN		4096			/* where a reading starts in the file */
 +#define RING_FREE		0
 +#define RING_READING		1
 +#define RING_FULL		2
@@ -468,6 +471,7 @@ diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 +				b->state = RING_READING;
 +				b->file = f;
 +				b->off = off;
++				b->len = want;
 +				b->gen = gen;
 +				Reader.next = off + want;
 +			}
@@ -536,31 +540,39 @@ diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 +{
 +	struct ring_req *r = (struct ring_req *)ctx;
 +	struct off_file *f = r->file;
-+	s64 off = r->base + offset, low = -1;
++	s64 off = r->base + offset;
 +	const u8 *p = NULL;
-+	int i, intr, restart = 0;
++	int i, intr, coming = 0, have_free = 0, restart = 0;
 +
 +	CpuSuspendIntr(&intr);
 +	for (i = 0; i < RingCount; i++) {
 +		struct ring_buf *b = &Ring[i];
 +
-+		if (b->state == RING_FREE || b->file != f || b->gen != Reader.gen)
++		if (b->state == RING_FREE) {
++			have_free = 1;
 +			continue;
-+		if (low < 0 || b->off < low)
-+			low = b->off;
-+		if (b->state == RING_FULL && off >= b->off && off < b->off + b->len) {
++		}
++		if (b->file != f || b->gen != Reader.gen || off < b->off || off >= b->off + b->len)
++			continue;
++		if (b->state == RING_FULL) {
 +			p = b->data + (off - b->off);
 +			*avail = (u32)(b->off + b->len - off);
++		} else {
++			coming = 1;	/* being read */
 +		}
 +	}
-+	/* not there: unless the reading is on its way to it, start the reading over at it */
-+	if (p == NULL && (Reader.file != f || off > Reader.next || (low >= 0 && off < low) ||
-+	                  (low < 0 && off != Reader.next))) {
++	/* or the next to be read, with a buffer free for it */
++	if (Reader.file == f && off >= Reader.next && off < Reader.next + RING_BUF_SIZE && have_free)
++		coming = 1;
++	/* neither there nor on its way (another file, behind or past the reading, the buffers all taken by other
++	   data): the reading starts over at it, from a RING_ALIGN boundary (whole sectors, read by DMA into aligned
++	   memory) */
++	if (p == NULL && !coming) {
 +		for (i = 0; i < RingCount; i++)
 +			if (Ring[i].state == RING_FULL)
 +				Ring[i].state = RING_FREE;
 +		Reader.file = f;
-+		Reader.next = off;
++		Reader.next = off & ~(s64)(RING_ALIGN - 1);
 +		Reader.gen++;
 +		restart = 1;
 +	}

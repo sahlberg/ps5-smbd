@@ -73,12 +73,15 @@ PS2RPC_IO_MAX ?= 992
 else
 PS2RPC_IO_MAX ?= $(PS2IPS_BUFF_SIZE)
 endif
-# the SMAP driver and netman: ps2sdk's, or with lwIP on the IOP ours, built from the same sources as ps2ip-nm.irx
+# the SMAP, netman and DEV9 drivers: ps2sdk's, or with lwIP on the IOP ours, built from the same sources as
+# ps2ip-nm.irx
 SMAP_IRX ?= $(PS2SDK)/iop/irx/smap.irx
 NETMAN_IRX ?= $(PS2SDK)/iop/irx/netman.irx
+DEV9_IRX ?= $(PS2SDK)/iop/irx/ps2dev9.irx
 ifneq ($(PS2_IOPSTACK),)
 SMAP_IRX := .deps/ps2/irx/smap.irx
 NETMAN_IRX := .deps/ps2/irx/netman.irx
+DEV9_IRX := .deps/ps2/irx/ps2dev9.irx
 PS2_NET  += -DSMBD_PS2_IOP_STACK
 PS2_IRX  += build/ps2/ps2ip_nm_irx.c build/ps2/ps2ips_irx.c
 PS2_LIBS := .deps/ps2rpc/lib/libdcerpc.a .deps/ps2rpc/lib/libsmb2_rpc.a .deps/ps2/lib/libps2ips.a
@@ -94,10 +97,10 @@ endif
 # the TCP/IP stack with 32 TCP connections, not ps2sdk's 5, receive buffers on cache lines, and
 # ps2ip_set_safe_mtu() (tools/build-ps2ip.sh, src/ps2ip_mtu.c); and the EE's side of lwIP on the IOP
 PS2IP_TCP_PCBS ?= 32
-.deps/ps2/lib/libps2ip.a .deps/ps2/lib/libps2ips.a .deps/ps2/irx/ps2ips.irx .deps/ps2/irx/ps2ip-nm.irx .deps/ps2/irx/smap.irx .deps/ps2/irx/netman.irx &: tools/build-ps2ip.sh src/ps2ip_mtu.c $(wildcard patches/ps2sdk-*.patch)
-	rm -f .deps/ps2/lib/libps2ip.a .deps/ps2/lib/libps2ips.a .deps/ps2/irx/ps2ips.irx .deps/ps2/irx/ps2ip-nm.irx .deps/ps2/irx/smap.irx .deps/ps2/irx/netman.irx && PS2IP_TCP_PCBS=$(PS2IP_TCP_PCBS) PS2IPS_BUFF_SIZE=$(PS2IPS_BUFF_SIZE) PS2IP_NM_SND_SEGS=$(PS2IP_NM_SND_SEGS) PS2IP_NM_TCP_WND=$(PS2IP_NM_TCP_WND) PS2IP_NM_POOL=$(PS2IP_NM_POOL) tools/build-ps2ip.sh
+.deps/ps2/lib/libps2ip.a .deps/ps2/lib/libps2ips.a .deps/ps2/irx/ps2ips.irx .deps/ps2/irx/ps2ip-nm.irx .deps/ps2/irx/smap.irx .deps/ps2/irx/netman.irx .deps/ps2/irx/ps2dev9.irx &: tools/build-ps2ip.sh src/ps2ip_mtu.c $(wildcard patches/ps2sdk-*.patch)
+	rm -f .deps/ps2/lib/libps2ip.a .deps/ps2/lib/libps2ips.a .deps/ps2/irx/ps2ips.irx .deps/ps2/irx/ps2ip-nm.irx .deps/ps2/irx/smap.irx .deps/ps2/irx/netman.irx .deps/ps2/irx/ps2dev9.irx && PS2IP_TCP_PCBS=$(PS2IP_TCP_PCBS) PS2IPS_BUFF_SIZE=$(PS2IPS_BUFF_SIZE) PS2IP_NM_SND_SEGS=$(PS2IP_NM_SND_SEGS) PS2IP_NM_TCP_WND=$(PS2IP_NM_TCP_WND) PS2IP_NM_POOL=$(PS2IP_NM_POOL) tools/build-ps2ip.sh
 
-build/ps2/dev9_irx.c: $(PS2SDK)/iop/irx/ps2dev9.irx
+build/ps2/dev9_irx.c: $(DEV9_IRX)
 	mkdir -p build/ps2 && bin2c $< $@ DEV9_irx
 build/ps2/netman_irx.c: $(NETMAN_IRX)
 	mkdir -p build/ps2 && bin2c $< $@ NETMAN_irx

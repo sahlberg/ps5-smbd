@@ -1,9 +1,9 @@
 ps2-smbd's changes to the SMAP driver (built from ps2sdk's source with lwIP on the IOP, tools/build-ps2ip.sh):
 - SmapTxDirect() (export 4) and SmapRxPoll() (export 5): ps2ip-nm's bulk path sends its frames and takes its
   ACKs itself, past netman's queue and the driver's thread: one frame a call into the Tx FIFO by DMA, left
-  running while the caller builds the next (the channel is programmed directly, without dev9's lock: nothing
-  else uses it during a bulk send). Meanwhile the driver's thread leaves Tx and Rx alone (no TXDNV or Rx
-  interrupts); the two share the FIFO and the BDs through a try-lock.
+  running while the caller builds the next (the channel is programmed directly, under dev9's lock: SpdDmaLock(),
+  patches/ps2sdk-dev9-dmalock.patch, so the hard drive's ATA DMA waits for it). Meanwhile the driver's thread
+  leaves Tx and Rx alone (no TXDNV or Rx interrupts); the two share the FIFO and the BDs through a try-lock.
 - The EMAC3's Tx threshold 4 instead of 12: each frame waited for that much of it from SMAP's buffer before
   going out (back-to-back frames: 10.1 MB/s with 12, 10.9 with 4).
 - Frames left queued when the Tx FIFO was full waited for TXDNV, which PCSX2 never raises: the driver also
@@ -28,6 +28,17 @@ diff -ruN a/iop/network/smap/src/exports.tab b/iop/network/smap/src/exports.tab
  END_EXPORT_TABLE
  #endif
  
+diff -ruN a/iop/network/smap/src/imports.lst b/iop/network/smap/src/imports.lst
+--- a/iop/network/smap/src/imports.lst
++++ b/iop/network/smap/src/imports.lst
+@@ -97,5 +97,7 @@
+ I_dev9RegisterPreDmaCb
+ I_dev9RegisterPostDmaCb
+ I_SpdDmaTransfer
++I_SpdDmaLock
++I_SpdDmaUnlock
+ I_SpdGetEthernetID
+ dev9_IMPORTS_end
 diff -ruN a/iop/network/smap/src/include/main.h b/iop/network/smap/src/include/main.h
 --- a/iop/network/smap/src/include/main.h
 +++ b/iop/network/smap/src/include/main.h
@@ -277,14 +288,14 @@ diff -ruN a/iop/network/smap/src/xfer.c b/iop/network/smap/src/xfer.c
  static inline void CopyToFIFO(volatile u8 *smap_regbase, const void *buffer, unsigned int length)
  {
      int i, result;
-@@ -210,6 +213,80 @@
+@@ -210,6 +213,83 @@
      return NumPacketsReceived;
  }
  
 +/* ps2-smbd: the one Tx DMA left running (SmapTxStart()/SmapTxFinish()). It programs the DEV9 DMA channel as
-+   SpdDmaTransfer() does, without dev9's lock and without waiting: during a bulk send nothing else uses the
-+   channel (the EE waits in the ps2ips RPC; Rx, which also uses it, is polled by the same caller, which finishes
-+   this first). */
++   SpdDmaTransfer() does, but does not wait: the channel is held with dev9's lock (SpdDmaLock(), our dev9.irx:
++   patches/ps2sdk-dev9-dmalock.patch) from the start to the finish, so the hard drive's ATA DMA waits for it,
++   and Rx, polled by the same caller, finishes it first. */
 +static struct
 +{
 +    int pending;
@@ -307,6 +318,9 @@ diff -ruN a/iop/network/smap/src/xfer.c b/iop/network/smap/src/xfer.c
 +    SizeRounded = (length + 3) & ~3;
 +    if (SmapDrivPrivData->TxBufferSpaceAvailable < SizeRounded)
 +        return -1;
++    blocks = length >> 6;
++    if (blocks > 0 && SpdDmaLock() < 0)
++        return -1;
 +    /* the FIFO space and the BD are the frame's from now; it counts as sent (NumPacketsInTx) when finished */
 +    SmapTxDma.pending    = 1;
 +    SmapTxDma.frame      = (const u8 *)frame;
@@ -314,7 +328,6 @@ diff -ruN a/iop/network/smap/src/xfer.c b/iop/network/smap/src/xfer.c
 +    SmapTxDma.bd_pointer = SMAP_REG16(SMAP_R_TXFIFO_WR_PTR) + SMAP_TX_BASE;
 +    SmapTxDma.bd_index   = SmapDrivPrivData->TxBDIndex++;
 +    SmapDrivPrivData->TxBufferSpaceAvailable -= SizeRounded;
-+    blocks               = length >> 6;
 +    SmapTxDma.dma_length = blocks << 6;
 +    if (blocks == 0)
 +        return 0;
@@ -342,6 +355,7 @@ diff -ruN a/iop/network/smap/src/xfer.c b/iop/network/smap/src/xfer.c
 +    if (SmapTxDma.dma_length) {
 +        while (dev9_chan->chcr & DMAC_CHCR_TR) {}
 +        while (SMAP_REG8(SMAP_R_TXFIFO_CTRL) & SMAP_TXFIFO_DMAEN) {}	/* as Dev9PostDmaCbHandler() */
++        SpdDmaUnlock();
 +    }
 +    for (i = SmapTxDma.dma_length; i < SmapTxDma.length; i += 4)
 +        SMAP_REG32(SMAP_R_TXFIFO_DATA) = *(const u32 *)(SmapTxDma.frame + i);
@@ -358,7 +372,7 @@ diff -ruN a/iop/network/smap/src/xfer.c b/iop/network/smap/src/xfer.c
  int HandleTxReqs(struct SmapDriverData *SmapDrivPrivData)
  {
      int result;
-@@ -228,16 +305,19 @@
+@@ -228,16 +308,19 @@
  
          data = NULL;
          if ((length = SMAPCommonTxPacketNext(SmapDrivPrivData, &data, &pbuf)) < 1) {

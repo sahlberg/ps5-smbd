@@ -35,15 +35,17 @@ Build options besides the address:
 - `PS2_IOPSTACK=1`: TCP/IP (lwIP) on the IOP instead of the EE, about twice as fast: on a PS2 slim, reads
   of about 1.8-1.9 MB/s against 0.87 MB/s, uploads of about 1.2 MB/s (network only: a `smbd-null*` file,
   SMB unsigned, wired PS2). The
-  IOP modules (lwIP, its RPC server, the network adapter's driver and netman) are built from ps2sdk's source
+  IOP modules (lwIP, its RPC server, the network adapter's driver, netman and DEV9) are built from ps2sdk's source
   with fixes that are not in ps2sdk yet (`patches/ps2sdk-*.patch`, ps2sdk PRs #982, #983, #984) and larger
   buffers.
 - `PS2_OFFLOAD=1` (with `PS2_IOPSTACK=1`, in development): plain unsigned SMB2 READs are answered on the IOP,
-  without the EE. Reads of a `smbd-null*` file reach about 10.8 MB/s from a PS2 slim (wired, against about
+  without the EE. Reads of a `smbd-null*` file reach about 10.9 MB/s from a PS2 slim (wired, against about
   11.9 MB/s that 100 Mbit/s carries): the IOP sends its own TCP segments straight to the network adapter
-  (`patches/ps2sdk-zgbulk-ps2ip-nm.patch`, `patches/ps2sdk-smap-ztxdirect.patch`). Files opened read-only on
-  a USB drive or memory card are read ahead on the IOP while their data goes out (a PS2 slim's USB 1.1 drive:
-  about 760 kB/s, from 570); the hard drive's still go through lwIP.
+  (`patches/ps2sdk-zgbulk-ps2ip-nm.patch`, `patches/ps2sdk-smap-ztxdirect.patch`). Files opened read-only are
+  read ahead on the IOP while their data goes out (a PS2 slim's USB 1.1 drive: about 760 kB/s, from 570); on
+  the hard drive too, whose DMA shares DEV9's channel with the adapter's (`patches/ps2sdk-dev9-dmalock.patch`;
+  tried in PCSX2 so far, not on a fat PS2). Made for one client on one connection:
+  one IOP thread answers the READs of all connections, so while it waits for a slow drive the others wait too.
 - `PS2_EXEC=1` (testing): a new build can be started from the network. Upload it to a share as
   `smbd-exec-NAME.elf` and read it, or log in as user `smbd-exec-NAME`; user `smbd-reload` starts
   `usb0:/ps2-smbd.elf`. No password is asked, so leave it out of a build for everyday use.

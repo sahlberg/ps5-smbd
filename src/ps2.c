@@ -1103,10 +1103,19 @@ int ps2_offload_register(int sock, const uint8_t file_id[16], uint64_t session_i
 	a.session_id = session_id;
 	a.tree_id = tree_id;
 	a.fd = -1;
-	/* a read-only file the IOP may read ahead itself (by this path, with a descriptor of its own): on the USB
-	   drives and memory cards; the hard drive's ATA DMA would share DEV9's channel with the network's */
-	if (path != NULL && strlen(path) < sizeof(a.path) && (!strncmp(path, "usb", 3) || !strncmp(path, "mc", 2)))
-		strcpy(a.path, path);
+	/* a read-only file the IOP may read ahead itself, by this path with a descriptor of its own: the hard drive's
+	   APA partitions by their PFS mount point (mounted: the file is open), the others as they are */
+	if (path != NULL) {
+		char pfs[sizeof(a.path)], part[48];
+
+		if (!strncmp(path, "hdd", 3)) {
+			if (hdd_path(path, pfs, sizeof(pfs), part, sizeof(part), 0) == HDD_PATH)
+				strcpy(a.path, pfs);
+		} else if (strlen(path) < sizeof(a.path) &&
+		           (!strncmp(path, "usb", 3) || !strncmp(path, "mc", 2) || !strncmp(path, "ata", 3))) {
+			strcpy(a.path, path);
+		}
+	}
 	if (fd >= 0 && (a.fd = ps2sdk_get_iop_fd(fd)) < 0)
 		return -1; /* not a file of the IOP's iomanX */
 	if (s < 0 || ps2ip_offload(OFFLOAD_OP_REGISTER, s, &a, sizeof(a)) < 0)
