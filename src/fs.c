@@ -661,6 +661,17 @@ static int open_file(struct smb2_server *srvr, struct smb2_context *smb2, struct
 			close(fd);
 			return reply(smb2, SMB2_CREATE, status_of(e));
 		}
+		if ((flags & O_TRUNC) && st.st_size > 0) {
+			/* the device ignored O_TRUNC (the PS2's memory cards): the file made empty by creating it anew */
+			close(fd);
+			if (unlink(path) < 0 || (fd = open(path, (flags & ~O_TRUNC) | O_CREAT | O_EXCL, FILE_MODE)) < 0)
+				return reply(smb2, SMB2_CREATE, status_of(errno));
+			if (fstat(fd, &st) < 0) {
+				int e = errno;
+				close(fd);
+				return reply(smb2, SMB2_CREATE, status_of(e));
+			}
+		}
 		h->fd = fd;
 		action = !exists ? ACTION_CREATED
 		         : disp == SMB2_FILE_SUPERSEDE ? ACTION_SUPERSEDED
