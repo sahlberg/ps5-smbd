@@ -58,6 +58,8 @@ struct handle {
 	int delete_on_close;
 	int null_read; /* a test file (smbd-null*): reads are zeros, writes are dropped, the device is not used */
 	int memlog_read; /* on the PS2, a file named smbd-memlog*: reads give the log in memory (src/main.c) */
+	int bench_read;  /* PS2_OFFLOAD: a file named smbd-bench*: opened for writing starts the drive test in its
+	                    folder, reads give its results (src/ps2.c) */
 	int exec_on_read; /* make ps2 PS2_EXEC=1: a file named smbd-exec*, run when it is read (see read_file) */
 #ifdef SMBD_PS2_OFFLOAD
 	int offload_sock; /* the IOP answers this file's READs on this socket (-1: it does not) */
@@ -692,6 +694,11 @@ static int open_file(struct smb2_server *srvr, struct smb2_context *smb2, struct
 
 		h->null_read = !strncasecmp(base ? base + 1 : path, "smbd-null", 9);
 		h->memlog_read = !strncasecmp(base ? base + 1 : path, "smbd-memlog", 11);
+#ifdef SMBD_PS2_OFFLOAD
+		h->bench_read = !strncasecmp(base ? base + 1 : path, "smbd-bench", 10);
+		if (h->bench_read && !read_only)
+			ps2_bench_start(path);
+#endif
 #ifdef SMBD_PS2_EXEC
 		h->exec_on_read = !strncasecmp(base ? base + 1 : path, "smbd-exec", 9);
 #endif
@@ -707,7 +714,7 @@ static int open_file(struct smb2_server *srvr, struct smb2_context *smb2, struct
 #ifdef SMBD_PS2_OFFLOAD
 	/* READs of a file are answered by the IOP, from the drive, without us (src/ps2.c) */
 	h->offload_sock = -1;
-	if (h->fd >= 0 && !h->exec_on_read && !h->memlog_read) {
+	if (h->fd >= 0 && !h->exec_on_read && !h->memlog_read && !h->bench_read) {
 		uint64_t session_id = 0;
 
 		smb2_get_session_id(smb2, &session_id);
@@ -828,6 +835,19 @@ static int read_file(struct smb2_server *srvr, struct smb2_context *smb2, struct
 		h->fd = -1;
 		ps2_exec(h->path);
 		return reply(smb2, SMB2_READ, SMB2_STATUS_INVALID_DEVICE_REQUEST);
+	}
+#endif
+#ifdef SMBD_PS2_OFFLOAD
+	if (h->bench_read) {
+		/* the drive test's results as text, padded with spaces to what is asked for (the file's size) */
+		buf = malloc(req->length);
+		if (!buf)
+			return reply(smb2, SMB2_READ, SMB2_STATUS_INSUFFICIENT_RESOURCES);
+		ps2_bench_text(buf, req->length, req->offset);
+		memset(rep, 0, sizeof(*rep));
+		rep->data = buf;
+		rep->data_length = req->length;
+		return 0;
 	}
 #endif
 #ifdef _EE

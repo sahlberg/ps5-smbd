@@ -51,6 +51,10 @@ void ps2_offload_connection(int fd); /* the IOP reads this client's SMB2 stream 
 int ps2_offload_register(int sock, const uint8_t file_id[16], uint64_t session_id, uint32_t tree_id, int fd,
                          const char *path, int writable);
 void ps2_offload_unregister(int sock, const uint8_t file_id[16]); /* before the file is closed */
+/* the drive test in the folder of path, on the IOP (a file named smbd-bench* opened for writing); its results
+   as text, len bytes from offset, padded with spaces */
+void ps2_bench_start(const char *path);
+void ps2_bench_text(unsigned char *buf, size_t len, unsigned long long offset);
 #endif
 int share_available(int index);
 /* 1 and the device a share's folder is on, or 0 when the share is not there now (a device may be 0) */

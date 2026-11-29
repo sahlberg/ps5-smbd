@@ -1275,6 +1275,76 @@ int ps2_offload_register(int sock, const uint8_t file_id[16], uint64_t session_i
 	return 0;
 }
 
+/* the drive test: ps2ips' offload_bench */
+#define OFFLOAD_OP_BENCH 6
+#define OFFLOAD_OP_BENCH_RESULT 7
+struct offload_bench {
+	uint32_t state, step, size;
+	int32_t error;
+	uint32_t chunk[4], us[8], cpu_ns[6];
+	char dir[200];
+};
+
+void ps2_bench_start(const char *path)
+{
+	struct offload_bench b;
+	char pfs[256], part[48];
+	const char *slash;
+
+	memset(&b, 0, sizeof(b));
+	if (!strncmp(path, "hdd", 3) && hdd_path(path, pfs, sizeof(pfs), part, sizeof(part), 1) == HDD_PATH)
+		path = pfs;
+	slash = strrchr(path, '/');
+	if (slash == NULL || (size_t)(slash - path) >= sizeof(b.dir))
+		return;
+	memcpy(b.dir, path, (size_t)(slash - path));
+	if (ps2ip_offload(OFFLOAD_OP_BENCH, 0, &b, sizeof(b)) < 0)
+		smbd_log("drive test: not started (one runs already)");
+	else
+		smbd_log("drive test started in %s", b.dir);
+}
+
+void ps2_bench_text(unsigned char *buf, size_t len, unsigned long long offset)
+{
+	static const char *const what[2] = { "write", "read" };
+	struct offload_bench b;
+	char text[1024];
+	size_t used = 0, i;
+
+	memset(&b, 0, sizeof(b));
+	if (ps2ip_offload(OFFLOAD_OP_BENCH_RESULT, 0, &b, sizeof(b)) < 0 || b.state == 0) {
+		used = (size_t)snprintf(text, sizeof(text), "no drive test run: open a file named smbd-bench* for writing\n");
+	} else {
+		b.dir[sizeof(b.dir) - 1] = 0;
+		used = (size_t)snprintf(text, sizeof(text), "drive test in %s, %lu MiB a pass, on the IOP (no network): %s\n",
+		                        b.dir, (unsigned long)(b.size >> 20), b.state == 1 ? "running" : "done");
+		for (int k = 0; k < 2; k++)
+			for (int c = 0; c < 4; c++) {
+				uint32_t us = b.us[k * 4 + c];
+
+				if (b.chunk[c] == 0 || used >= sizeof(text))
+					continue;
+				if (us)
+					used += (size_t)snprintf(text + used, sizeof(text) - used, "%-5s %4lu KiB requests: %6lu kB/s\n",
+					                         what[k], (unsigned long)(b.chunk[c] >> 10),
+					                         (unsigned long)((unsigned long long)b.size * 1000000 / 1024 / us));
+			}
+		if (b.cpu_ns[1] && used < sizeof(text))
+			used += (size_t)snprintf(text + used, sizeof(text) - used,
+			                         "IOP, ns each: semaphore signal+wait %lu, thread ping-pong (2 switches) %lu, "
+			                         "DelayThread(100) %lu, clock read %lu, interrupts off+on %lu, memcpy 32 KiB %lu\n",
+			                         (unsigned long)b.cpu_ns[0], (unsigned long)b.cpu_ns[1], (unsigned long)b.cpu_ns[2],
+			                         (unsigned long)b.cpu_ns[3], (unsigned long)b.cpu_ns[4], (unsigned long)b.cpu_ns[5]);
+		if (b.error && used < sizeof(text))
+			used += (size_t)snprintf(text + used, sizeof(text) - used, "error %ld after %lu passes\n",
+			                         (long)b.error, (unsigned long)b.step);
+	}
+	if (used > sizeof(text))
+		used = sizeof(text);
+	for (i = 0; i < len; i++)
+		buf[i] = offset + i < used ? (unsigned char)text[offset + i] : (offset + i == len - 1 ? '\n' : ' ');
+}
+
 void ps2_offload_unregister(int sock, const uint8_t file_id[16])
 {
 	uint8_t arg[16];

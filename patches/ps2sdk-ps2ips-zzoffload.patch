@@ -31,7 +31,7 @@ Applies after the other ps2sdk-ps2ips-* patches.
 diff -ruN a/common/include/ps2ip_rpc.h b/common/include/ps2ip_rpc.h
 --- a/common/include/ps2ip_rpc.h
 +++ b/common/include/ps2ip_rpc.h
-@@ -46,6 +46,45 @@
+@@ -46,6 +46,61 @@
      PS2IPS_ID_COUNT
  };
  
@@ -44,6 +44,22 @@ diff -ruN a/common/include/ps2ip_rpc.h b/common/include/ps2ip_rpc.h
 +#define OFFLOAD_OP_UNREGISTER	3	/* no longer: arg is the FileId (16 bytes) */
 +#define OFFLOAD_OP_STATS	4	/* the socket's counters: arg becomes an offload_stats */
 +#define OFFLOAD_FILE_WRITABLE	1	/* offload_register_arg.flags */
++#define OFFLOAD_OP_BENCH	6	/* a drive test on the IOP: arg is an offload_bench (dir, size); it runs on its own */
++#define OFFLOAD_OP_BENCH_RESULT	7	/* its progress and results: arg becomes an offload_bench */
++
++/* the drive test: a file of size bytes in dir written and read in each request size of chunk[], timed (us[]) */
++typedef struct
++{
++    u32 state;          /* 0 never run, 1 running, 2 done */
++    u32 step;           /* passes done */
++    u32 size;
++    s32 error;          /* of the pass that failed, or 0 */
++    u32 chunk[4];
++    u32 us[8];          /* write passes, then read passes */
++    u32 cpu_ns[6];      /* ns: sema signal+wait (no switch), thread ping-pong (2 switches), DelayThread(100),
++                           GetSystemTime+SysClock2USec, CpuSuspendIntr+CpuResumeIntr, 32 KiB memcpy */
++    char dir[200];
++} offload_bench;
 +#define OFFLOAD_OP_BULK		5	/* ps2ip-nm's bulk path: arg becomes its counters (12 u32), or with arg's first u32
 +				   0xFA11 the record of the last bulk send that failed (and is cleared) */
 +
@@ -204,15 +220,17 @@ diff -ruN a/iop/tcpip/tcpips/src/bulk_min.h b/iop/tcpip/tcpips/src/bulk_min.h
 diff -ruN a/iop/tcpip/tcpips/src/imports.lst b/iop/tcpip/tcpips/src/imports.lst
 --- a/iop/tcpip/tcpips/src/imports.lst
 +++ b/iop/tcpip/tcpips/src/imports.lst
-@@ -3,6 +3,7 @@
+@@ -3,6 +3,9 @@
  I_CreateThread
  I_StartThread
  I_GetThreadId
 +I_DelayThread
++I_GetSystemTime
++I_SysClock2USec
  thbase_IMPORTS_end
  
  stdio_IMPORTS_start
-@@ -50,6 +51,10 @@
+@@ -50,6 +53,10 @@
  I_lwip_select
  I_lwip_ioctl
  I_ps2ip_getconfig
@@ -223,7 +241,7 @@ diff -ruN a/iop/tcpip/tcpips/src/imports.lst b/iop/tcpip/tcpips/src/imports.lst
  I_ps2ip_setconfig
  #ifdef PS2IP_DNS
  I_lwip_gethostbyname
-@@ -57,3 +62,23 @@
+@@ -57,3 +64,26 @@
  I_dns_getserver
  #endif
  ps2ip_IMPORTS_end
@@ -233,6 +251,7 @@ diff -ruN a/iop/tcpip/tcpips/src/imports.lst b/iop/tcpip/tcpips/src/imports.lst
 +I_iomanX_close
 +I_iomanX_read
 +I_iomanX_write
++I_iomanX_remove
 +I_iomanX_lseek64
 +I_iomanX_lseek
 +iomanX_IMPORTS_end
@@ -240,17 +259,19 @@ diff -ruN a/iop/tcpip/tcpips/src/imports.lst b/iop/tcpip/tcpips/src/imports.lst
 +sysmem_IMPORTS_start
 +I_AllocSysMemory
 +I_QueryMaxFreeMemSize
++I_FreeSysMemory
 +sysmem_IMPORTS_end
 +
 +thsemap_IMPORTS_start
 +I_CreateSema
++I_DeleteSema
 +I_WaitSema
 +I_SignalSema
 +thsemap_IMPORTS_end
 diff -ruN a/iop/tcpip/tcpips/src/iomanx_min.h b/iop/tcpip/tcpips/src/iomanx_min.h
 --- a/iop/tcpip/tcpips/src/iomanx_min.h
 +++ b/iop/tcpip/tcpips/src/iomanx_min.h
-@@ -0,0 +1,25 @@
+@@ -0,0 +1,27 @@
 +/* The two iomanX calls offload.c needs, without iomanX.h: its inline read()/write()/close() would clash
 +   with lwIP's socket names. */
 +#ifndef IOMANX_MIN_H
@@ -263,6 +284,7 @@ diff -ruN a/iop/tcpip/tcpips/src/iomanx_min.h b/iop/tcpip/tcpips/src/iomanx_min.
 +extern int iomanX_close(int fd);
 +extern int iomanX_read(int fd, void *ptr, int size);
 +extern int iomanX_write(int fd, void *ptr, int size);
++extern int iomanX_remove(const char *name);
 +extern s64 iomanX_lseek64(int fd, s64 offset, int whence);
 +extern int iomanX_lseek(int fd, int offset, int whence);
 +
@@ -272,6 +294,7 @@ diff -ruN a/iop/tcpip/tcpips/src/iomanx_min.h b/iop/tcpip/tcpips/src/iomanx_min.
 +#define I_iomanX_close DECLARE_IMPORT(5, iomanX_close)
 +#define I_iomanX_read DECLARE_IMPORT(6, iomanX_read)
 +#define I_iomanX_write DECLARE_IMPORT(7, iomanX_write)
++#define I_iomanX_remove DECLARE_IMPORT(10, iomanX_remove)
 +#define I_iomanX_lseek64 DECLARE_IMPORT(30, iomanX_lseek64)
 +#define I_iomanX_lseek DECLARE_IMPORT(8, iomanX_lseek)
 +
@@ -292,7 +315,7 @@ diff -ruN a/iop/tcpip/tcpips/src/irx_imports.h b/iop/tcpip/tcpips/src/irx_import
 diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 --- a/iop/tcpip/tcpips/src/offload.c
 +++ b/iop/tcpip/tcpips/src/offload.c
-@@ -0,0 +1,1477 @@
+@@ -0,0 +1,1699 @@
 +/*
 + * ps2-smbd's SMB2 offload (not in ps2sdk). For a socket the EE has enabled, ps2ips reads the TCP stream
 + * itself and splits it into SMB2 PDUs (a 4-byte length, the 64-byte header, the command's fixed part).
@@ -869,6 +892,221 @@ diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 +	} while (busy);
 +	iomanX_close(f->rfd);
 +	f->rfd = -1;
++}
++
++/* ---- the drive test (OFFLOAD_OP_BENCH): the drive's own speed, on the IOP, without the network ----
++   A file of Bench.size bytes in the folder given is written in each request size, then read in each, timed
++   from the open to the close, and removed. It runs on a thread of its own, so the server goes on meanwhile. */
++static offload_bench Bench;
++static int BenchThreadId = -1, BenchSema = -1;
++static u32 bench_us(const iop_sys_clock_t *a, const iop_sys_clock_t *b);
++static int PingSema = -1, PongSema = -1, PingThreadId = -1;
++static volatile int PingStop;
++
++static void PingThread(void *arg)
++{
++	(void)arg;
++	for (;;) {
++		WaitSema(PingSema);
++		if (PingStop)
++			continue;
++		SignalSema(PongSema);
++	}
++}
++
++/* the CPU's costs, in ns each: N rounds timed */
++static void bench_cpu(void)
++{
++	iop_sema_t sema = { 0, 0, 0, 1 };
++	iop_sys_clock_t t0, t1, c;
++	iop_thread_t t;
++	static u8 src[32768] __attribute__((aligned(4)));
++	u8 *dst = Ring[0].data;
++	u32 sec, usec;
++	int i, intr, s = CreateSema(&sema);
++	const int N = 2000;
++
++	/* a semaphore signalled and taken, no other thread waiting: no switch */
++	GetSystemTime(&t0);
++	for (i = 0; i < N; i++) {
++		SignalSema(s);
++		WaitSema(s);
++	}
++	GetSystemTime(&t1);
++	Bench.cpu_ns[0] = bench_us(&t0, &t1) * 1000 / N;
++	DeleteSema(s);
++	/* ping-pong with a thread above this one: each round two switches */
++	if (PingThreadId < 0) {
++		PingSema = CreateSema(&sema);
++		PongSema = CreateSema(&sema);
++		memset(&t, 0, sizeof(t));
++		t.attr = TH_C;
++		t.thread = PingThread;
++		t.stacksize = 0x800;
++		t.priority = READER_PRIO - 1;
++		if ((PingThreadId = CreateThread(&t)) >= 0)
++			StartThread(PingThreadId, NULL);
++	}
++	PingStop = 0;
++	GetSystemTime(&t0);
++	for (i = 0; i < N; i++) {
++		SignalSema(PingSema);
++		WaitSema(PongSema);
++	}
++	GetSystemTime(&t1);
++	Bench.cpu_ns[1] = bench_us(&t0, &t1) * 1000 / N;
++	/* DelayThread(100): how long it really sleeps */
++	GetSystemTime(&t0);
++	for (i = 0; i < 200; i++)
++		DelayThread(100);
++	GetSystemTime(&t1);
++	Bench.cpu_ns[2] = bench_us(&t0, &t1) * 1000 / 200;
++	/* the clock read and turned into microseconds */
++	GetSystemTime(&t0);
++	for (i = 0; i < N; i++) {
++		GetSystemTime(&c);
++		SysClock2USec(&c, &sec, &usec);
++	}
++	GetSystemTime(&t1);
++	Bench.cpu_ns[3] = bench_us(&t0, &t1) * 1000 / N;
++	/* interrupts off and on */
++	GetSystemTime(&t0);
++	for (i = 0; i < N; i++) {
++		CpuSuspendIntr(&intr);
++		CpuResumeIntr(intr);
++	}
++	GetSystemTime(&t1);
++	Bench.cpu_ns[4] = bench_us(&t0, &t1) * 1000 / N;
++	/* sysclib's memcpy, 32 KiB */
++	if (dst == NULL) {
++		static u8 *own;
++
++		if (own == NULL)
++			own = AllocSysMemory(0, sizeof(src), NULL);
++		dst = own;
++	}
++	if (dst != NULL) {
++		GetSystemTime(&t0);
++		for (i = 0; i < 20; i++)
++			memcpy(dst, src, sizeof(src));
++		GetSystemTime(&t1);
++		Bench.cpu_ns[5] = bench_us(&t0, &t1) * 1000 / 20;
++	}
++}
++
++static u32 bench_us(const iop_sys_clock_t *a, const iop_sys_clock_t *b)
++{
++	iop_sys_clock_t d;
++	u64 ta = (u64)a->hi << 32 | a->lo, tb = (u64)b->hi << 32 | b->lo, dt = tb - ta;
++	u32 sec, usec;
++
++	d.hi = (u32)(dt >> 32);
++	d.lo = (u32)dt;
++	SysClock2USec(&d, &sec, &usec);
++	return sec * 1000000 + usec;
++}
++
++static int bench_pass(const char *path, int write, u8 *buf, u32 chunk, u32 size, u32 *us)
++{
++	iop_sys_clock_t t0, t1;
++	u32 done;
++	int fd, n = 0;
++
++	GetSystemTime(&t0);
++	fd = iomanX_open(path, write ? (2 | 0x200 | 0x400) /* O_WRONLY | O_CREAT | O_TRUNC */ : 1 /* O_RDONLY */, 0666);
++	if (fd < 0)
++		return fd;
++	for (done = 0; done < size; done += chunk)
++		if ((n = write ? iomanX_write(fd, buf, (int)chunk) : iomanX_read(fd, buf, (int)chunk)) != (int)chunk)
++			break;
++	iomanX_close(fd);
++	GetSystemTime(&t1);
++	if (done < size)
++		return n < 0 ? n : -5;	/* EIO */
++	*us = bench_us(&t0, &t1);
++	return 0;
++}
++
++static void BenchThread(void *arg)
++{
++	(void)arg;
++	for (;;) {
++		char path[256];
++		u8 *buf;
++		u32 max = 0;
++		int i, k, r = 0;
++
++		WaitSema(BenchSema);
++		bench_cpu();
++		for (i = 0; i < 4; i++)
++			if (Bench.chunk[i] > max)
++				max = Bench.chunk[i];
++		/* the largest request size there is memory for; larger ones are left out */
++		while ((buf = AllocSysMemory(0, (int)max, NULL)) == NULL && max > 32 * 1024)
++			max >>= 1;
++		for (i = 0; i < 4; i++)
++			if (Bench.chunk[i] > max)
++				Bench.chunk[i] = 0;
++		{
++			static const char name[] = "/smbd-bench.tmp";
++			int n = 0;
++
++			while (Bench.dir[n] && n < (int)sizeof(path) - (int)sizeof(name))
++				n++;
++			memcpy(path, Bench.dir, n);
++			memcpy(path + n, name, sizeof(name));
++		}
++		if (buf == NULL) {
++			Bench.error = -12;	/* ENOMEM */
++		} else {
++			for (i = 0; i < (int)max; i++)
++				buf[i] = (u8)(i * 7);
++			for (k = 0; k < 2 && r == 0; k++)	/* writes, then reads */
++				for (i = 0; i < 4 && r == 0; i++) {
++					if (Bench.chunk[i] == 0)
++						continue;
++					r = bench_pass(path, k == 0, buf, Bench.chunk[i], Bench.size, &Bench.us[k * 4 + i]);
++					if (r < 0)
++						Bench.error = r;
++					Bench.step++;
++				}
++			iomanX_remove(path);
++			FreeSysMemory(buf);
++		}
++		Bench.state = 2;
++	}
++}
++
++static int bench_start(const offload_bench *a)
++{
++	iop_sema_t sema = { 0, 0, 0, 1 };
++	iop_thread_t t;
++
++	if (Bench.state == 1)
++		return -1;
++	if (BenchThreadId < 0) {
++		if (BenchSema < 0 && (BenchSema = CreateSema(&sema)) < 0)
++			return -1;
++		memset(&t, 0, sizeof(t));
++		t.attr = TH_C;
++		t.thread = BenchThread;
++		t.stacksize = 0x2000;
++		t.priority = READER_PRIO;
++		if ((BenchThreadId = CreateThread(&t)) < 0 || StartThread(BenchThreadId, NULL) < 0) {
++			BenchThreadId = -1;
++			return -1;
++		}
++	}
++	memset(&Bench, 0, sizeof(Bench));
++	memcpy(Bench.dir, a->dir, sizeof(Bench.dir));
++	Bench.dir[sizeof(Bench.dir) - 1] = 0;
++	Bench.size = a->size ? a->size : 64 * 1024 * 1024;
++	Bench.chunk[0] = 32 * 1024;
++	Bench.chunk[1] = 128 * 1024;
++	Bench.chunk[2] = 256 * 1024;
++	Bench.state = 1;
++	SignalSema(BenchSema);
++	return 0;
 +}
 +
 +void offload_reset(int s)
@@ -1753,6 +1991,13 @@ diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 +		ps2ip_bulk_stats((u32 *)pkt->arg);
 +		result = 0;
 +		break;
++	case OFFLOAD_OP_BENCH:
++		result = bench_start((const offload_bench *)pkt->arg);
++		break;
++	case OFFLOAD_OP_BENCH_RESULT:
++		memcpy(pkt->arg, &Bench, sizeof(Bench));
++		result = 0;
++		break;
 +	case OFFLOAD_OP_STATS:
 +		st = sock_of(pkt->socket);
 +		if (st) {
@@ -1990,7 +2235,7 @@ diff -ruN a/iop/tcpip/tcpips/src/ps2ips.c b/iop/tcpip/tcpips/src/ps2ips.c
 diff -ruN a/iop/tcpip/tcpips/src/sysmem_min.h b/iop/tcpip/tcpips/src/sysmem_min.h
 --- a/iop/tcpip/tcpips/src/sysmem_min.h
 +++ b/iop/tcpip/tcpips/src/sysmem_min.h
-@@ -0,0 +1,16 @@
+@@ -0,0 +1,18 @@
 +/* sysmem's AllocSysMemory(), QueryMaxFreeMemSize() for offload.c (the read-ahead ring), without sysmem.h */
 +#ifndef SYSMEM_MIN_H
 +#define SYSMEM_MIN_H
@@ -2000,10 +2245,12 @@ diff -ruN a/iop/tcpip/tcpips/src/sysmem_min.h b/iop/tcpip/tcpips/src/sysmem_min.
 +
 +extern void *AllocSysMemory(int mode, int size, void *ptr);
 +extern u32 QueryMaxFreeMemSize(void);
++extern int FreeSysMemory(void *ptr);
 +
 +#define sysmem_IMPORTS_start DECLARE_IMPORT_TABLE(sysmem, 1, 1)
 +#define sysmem_IMPORTS_end END_IMPORT_TABLE
 +#define I_AllocSysMemory DECLARE_IMPORT(4, AllocSysMemory)
 +#define I_QueryMaxFreeMemSize DECLARE_IMPORT(7, QueryMaxFreeMemSize)
++#define I_FreeSysMemory DECLARE_IMPORT(5, FreeSysMemory)
 +
 +#endif

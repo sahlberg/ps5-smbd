@@ -56,7 +56,10 @@ Build options besides the address:
   `usb0:/ps2-smbd.elf`. No password is asked, so leave it out of a build for everyday use.
 - Files named `smbd-null*` read back as zeros and drop what is written to them, without using the drive,
   to time the network alone in either direction. A file named `smbd-memlog*` (64 KiB, say) reads back as the
-  newest part of the log, which is also kept in memory.
+  newest part of the log, which is also kept in memory. With `PS2_OFFLOAD`, writing a file named `smbd-bench*`
+  starts a test of the drive it is on, on the IOP without the network (a 64 MiB file in its folder written and
+  read in 32, 128 and 256 KiB requests, and what a thread switch and the like cost); reading the file (1 KiB or
+  more) gives the results.
 - `PS2_NOHDD=1` leaves out the hard drive's drivers (in PCSX2 without a drive image they wait a minute),
   `PS2_LOGFILE=usb0:/smbd-log.txt` writes the log to a file.
 
