@@ -8,11 +8,237 @@ writes the fat PS2's hard drive by DMA, past FatFs):
 - 0x0103 SYNC: the file's entry written, FatFs' one sector window (FF_FS_TINY) dropped: it may hold a sector
   the writer has written since.
 The file's position stays where it was.
+- 0x0104 RESERVE (u64 bytes wanted, u64 at least; out: the fragment list) and 0x0105 COMMIT (u64 size, u32
+  final), exFAT: clusters reserved for the file in memory only (a free run found in the bitmap; FatFs' own
+  allocation passes over it), the part written attached to the file at COMMIT in one go (its bitmap bits, a FAT
+  chain if it is not contiguous, the entry); final, close or TRUNCATE let the rest go. Nothing changes on the
+  drive till then. Growing by f_lseek() wrote a bitmap sector for each cluster, some 165 ms for 8 MiB.
+  FatFs (common/external_deps/fatfs, fetched by its sha256) gets ff_resv_add(), ff_resv_del(), ff_find_run(),
+  ff_attach() for that, and find_bitmap() passes over the reserved clusters.
 
+diff -ruN a/common/external_deps/fatfs/source/ff.c b/common/external_deps/fatfs/source/ff.c
+--- a/common/external_deps/fatfs/source/ff.c
++++ b/common/external_deps/fatfs/source/ff.c
+@@ -1318,6 +1318,25 @@
+ /* Find a contiguous free cluster block */
+ /*--------------------------------------*/
+ 
++/* ps2-smbd: clusters reserved in memory (ff_resv_add()): not marked in the bitmap, but not free to FatFs either:
++   find_bitmap() takes them as in use */
++#define FF_RESV_MAX	32
++static struct {
++	FATFS* fs;
++	DWORD scl, ncl;
++} FfResv[FF_RESV_MAX];
++static int FfResvN;	/* entries in use */
++
++static int ff_resv_has (FATFS* fs, DWORD clst)
++{
++	int i;
++
++	for (i = 0; i < FF_RESV_MAX; i++) {
++		if (FfResv[i].ncl != 0 && FfResv[i].fs == fs && clst - FfResv[i].scl < FfResv[i].ncl) return 1;
++	}
++	return 0;
++}
++
+ static DWORD find_bitmap (	/* 0:Not found, 2..:Cluster block found, 0xFFFFFFFF:Disk error */
+ 	FATFS* fs,	/* Filesystem object */
+ 	DWORD clst,	/* Cluster number to scan from */
+@@ -1337,7 +1356,10 @@
+ 		i = val / 8 % SS(fs); bm = 1 << (val % 8);
+ 		do {
+ 			do {
++				DWORD cur = val;	/* (ps2-smbd: the bit's cluster - 2) */
++
+ 				bv = fs->win[i] & bm; bm <<= 1;		/* Get bit value */
++				if (bv == 0 && FfResvN != 0 && ff_resv_has(fs, cur + 2)) bv = 1;	/* Reserved: in use */
+ 				if (++val >= fs->n_fatent - 2) {	/* Next cluster (with wrap-around) */
+ 					val = 0; bm = 0; i = SS(fs);
+ 				}
+@@ -1434,6 +1456,132 @@
+ 	return FR_OK;
+ }
+ 
++/*-----------------------------------------------------------------*/
++/* ps2-smbd: clusters reserved in memory, and attached to a file    */
++/*-----------------------------------------------------------------*/
++
++int ff_resv_add (FATFS* fs, DWORD scl, DWORD ncl)
++{
++	int i;
++
++	for (i = 0; i < FF_RESV_MAX; i++) {
++		if (FfResv[i].ncl == 0) {
++			FfResv[i].fs = fs; FfResv[i].scl = scl; FfResv[i].ncl = ncl;
++			FfResvN++;
++			return 0;
++		}
++	}
++	return -1;
++}
++
++/* scl..scl+ncl-1 no longer reserved: what of it the entries hold (the start, the end or all of an entry; a part
++   in the middle splits it when there is a free entry for the rest, else the rest stays reserved) */
++void ff_resv_del (FATFS* fs, DWORD scl, DWORD ncl)
++{
++	DWORD ecl = scl + ncl;
++	int i;
++
++	for (i = 0; i < FF_RESV_MAX; i++) {
++		DWORD s = FfResv[i].scl, e = FfResv[i].scl + FfResv[i].ncl;
++
++		if (FfResv[i].ncl == 0 || FfResv[i].fs != fs || ecl <= s || scl >= e) continue;
++		if (scl <= s && ecl >= e) {	/* all of it */
++			FfResv[i].ncl = 0;
++			FfResvN--;
++		} else if (scl <= s) {		/* its start */
++			FfResv[i].scl = ecl; FfResv[i].ncl = e - ecl;
++		} else if (ecl >= e) {		/* its end */
++			FfResv[i].ncl = scl - s;
++		} else {					/* its middle */
++			FfResv[i].ncl = scl - s;
++			ff_resv_add(fs, ecl, e - ecl);
++		}
++	}
++}
++
++DWORD ff_find_run (FATFS* fs, DWORD hint, DWORD want, DWORD min, DWORD* got)
++{
++	DWORD n = want, scl;
++
++	if (fs->fs_type != FS_EXFAT || want == 0) return 0;
++	if (hint < 2 || hint >= fs->n_fatent) hint = fs->last_clst;
++	if (hint < 2 || hint >= fs->n_fatent) hint = 2;
++	if (min == 0) min = 1;
++	if (n > fs->n_fatent - 2) n = fs->n_fatent - 2;
++	if (min > n) return 0;
++	for (;;) {
++		scl = find_bitmap(fs, hint, n);
++		if (scl == 0xFFFFFFFF) return scl;
++		if (scl != 0) {
++			*got = n;
++			return scl;
++		}
++		if (n <= min) return 0;
++		n = (n / 2 < min) ? min : n / 2;	/* no run that long: half */
++	}
++}
++
++FRESULT ff_attach (FIL* fp, DWORD scl, DWORD ncl)
++{
++	FFOBJID* obj = &fp->obj;
++	FATFS* fs = obj->fs;
++	FRESULT res;
++	DWORD csz, n, c, lcl = 0;
++
++	if (fs->fs_type != FS_EXFAT || ncl == 0 || scl < 2 || scl + ncl > fs->n_fatent) return FR_INT_ERR;
++	if (obj->stat == 3 || obj->n_frag != 0) {	/* FatFs' own chain changes of this session on the FAT first */
++		res = f_sync(fp);
++		if (res != FR_OK) return res;
++	}
++	if (obj->sclust != 0) {	/* the file's last cluster (exFAT allocates what its size covers) */
++		csz = (DWORD)fs->csize * SS(fs);
++		n = (DWORD)((obj->objsize + csz - 1) / csz);
++		if (n == 0) return FR_INT_ERR;
++		if (obj->stat == 2) {
++			lcl = obj->sclust + n - 1;
++		} else {
++			lcl = obj->sclust;
++			while (--n) {
++				c = get_fat(obj, lcl);
++				if (c == 0xFFFFFFFF) return FR_DISK_ERR;
++				if (c < 2 || c >= fs->n_fatent) return FR_INT_ERR;
++				lcl = c;
++			}
++		}
++	}
++	res = change_bitmap(fs, scl, ncl, 1);	/* (FR_INT_ERR when one was in use: not free after all) */
++	if (res != FR_OK) return res;
++	if (obj->sclust == 0) {			/* the file's first clusters */
++		obj->sclust = scl;
++		obj->stat = 2;
++	} else if (obj->stat == 2 && scl == lcl + 1) {
++		/* still contiguous: no FAT chain */
++	} else {
++		if (obj->stat == 2) {		/* not contiguous from now: the chain of what was, on the FAT */
++			obj->n_cont = lcl - obj->sclust;
++			obj->stat = 3;
++			res = fill_first_frag(obj);
++			if (res != FR_OK) return res;
++		}
++		res = put_fat(fs, lcl, scl);
++		if (res != FR_OK) return res;
++	}
++	if (obj->stat != 2) {
++		for (c = scl; c < scl + ncl; c++) {
++			res = put_fat(fs, c, (c + 1 < scl + ncl) ? c + 1 : 0xFFFFFFFF);
++			if (res != FR_OK) return res;
++		}
++	}
++	fs->last_clst = scl + ncl - 1;
++	if (fs->free_clst <= fs->n_fatent - 2) {
++		fs->free_clst -= ncl;
++		fs->fsi_flag |= 1;
++	}
++	fp->flag |= FA_MODIFIED;
++	return FR_OK;
++}
++
++
+ #endif	/* FF_FS_EXFAT && !FF_FS_READONLY */
+ 
+ 
+diff -ruN a/common/external_deps/fatfs/source/include/ff.h b/common/external_deps/fatfs/source/include/ff.h
+--- a/common/external_deps/fatfs/source/include/ff.h
++++ b/common/external_deps/fatfs/source/include/ff.h
+@@ -378,6 +378,15 @@
+ 	DWORD clst		/* Cluster number to get the value */
+ );
+ 
++/* ps2-smbd (exFAT): clusters reserved in memory for a writer that writes them itself, not marked in the bitmap
++   until they are attached to a file; FatFs' allocation passes over them meanwhile */
++int ff_resv_add (FATFS* fs, DWORD scl, DWORD ncl);	/* 0, or -1 (the table full) */
++void ff_resv_del (FATFS* fs, DWORD scl, DWORD ncl);	/* (no longer reserved: attached, or let go) */
++DWORD ff_find_run (FATFS* fs, DWORD hint, DWORD want, DWORD min, DWORD* got);	/* a free run of up to want
++							   clusters (at least min), from hint on: its first, 0 none, 0xFFFFFFFF error */
++FRESULT ff_attach (FIL* fp, DWORD scl, DWORD ncl);	/* clusters scl.. (free) made the end of fp's chain: marked in
++							   the bitmap, on the FAT if the file is not contiguous; the size the caller's */
++
+ /*--------------------------------------------------------------*/
+ /* Additional Functions                                         */
+ /*--------------------------------------------------------------*/
 diff -ruN a/iop/fs/bdmfs_fatfs/src/fs_driver.c b/iop/fs/bdmfs_fatfs/src/fs_driver.c
 --- a/iop/fs/bdmfs_fatfs/src/fs_driver.c
 +++ b/iop/fs/bdmfs_fatfs/src/fs_driver.c
-@@ -734,6 +734,54 @@
+@@ -387,6 +387,8 @@
+     return ret;
+ }
+ 
++static void rsv_close(FIL *file);
++
+ //---------------------------------------------------------------------------
+ static int fs_close(iop_file_t *fd)
+ {
+@@ -397,6 +399,7 @@
+     _fs_lock();
+ 
+     if (fd->privdata) {
++        rsv_close(fd->privdata);	/* (ps2-smbd: clusters reserved for it and not attached: free again) */
+         ret = f_close(fd->privdata);
+         fd->privdata = NULL;
+     }
+@@ -713,6 +716,9 @@
+     DWORD iClusterStart = file->obj.sclust;
+     DWORD iClusterCurrent = iClusterStart;
+ 
++    if (iClusterStart == 0)
++        return 0;	/* (ps2-smbd: an empty file has no clusters) */
++
+     do {
+         DWORD iClusterNext = get_fat(&file->obj, iClusterCurrent);
+         if (iClusterNext != (iClusterCurrent + 1)) {
+@@ -734,6 +740,237 @@
      return iFragCount;
  }
  
@@ -26,9 +252,183 @@ diff -ruN a/iop/fs/bdmfs_fatfs/src/fs_driver.c b/iop/fs/bdmfs_fatfs/src/fs_drive
 +#define BDMFS_IOCTL_EXTEND   0x0101
 +#define BDMFS_IOCTL_TRUNCATE 0x0102
 +#define BDMFS_IOCTL_SYNC     0x0103
++#define BDMFS_IOCTL_RESERVE  0x0104
++#define BDMFS_IOCTL_COMMIT   0x0105
 +#ifndef FA_MODIFIED
 +#define FA_MODIFIED 0x40	/* (ff.c's) */
 +#endif
++
++/* ps2-smbd (exFAT): clusters reserved for a file in memory, its writer writing them itself, attached to it when
++   committed. Growing a file by f_lseek() wrote a bitmap sector for each cluster (some 165 ms for 8 MiB on a fat
++   PS2, the upload stopped meanwhile); a reservation marks nothing on the drive: a run found in the bitmap, kept
++   from FatFs' allocation (ff_resv_add()), the part written attached at the end in one go (its bitmap bits, the
++   FAT chain if it is not contiguous, the entry). If the PS2 goes off meanwhile, the drive is as it was (the file
++   as last committed).
++   RESERVE (data: u64 bytes wanted, u64 bytes at least; rdata: the fragment list out): a further run reserved for
++   the file (right after its clusters or its last run when that is free); the file's fragments then, its clusters
++   and its runs in order, their count (or a negative errno: -ENOSPC no run that long, -EINVAL not exFAT).
++   COMMIT (data: u64 size, u32 final): the runs' clusters the size needs attached in order, the size at least
++   that, the entry written; final: the runs' rest free again (also at close, and before a TRUNCATE). */
++#if FF_MAX_SS == FF_MIN_SS
++#define RSV_SS(fs) ((DWORD)FF_MAX_SS)
++#else
++#define RSV_SS(fs) ((DWORD)(fs)->ssize)
++#endif
++#define RSV_FILES 4
++#define RSV_RUNS  15
++static struct rsv {
++    FIL *fp;
++    int n;
++    DWORD scl[RSV_RUNS], ncl[RSV_RUNS];	/* the runs not attached yet, in the file's order */
++} Rsv[RSV_FILES];
++
++static struct rsv *rsv_of(FIL *fp, int make)
++{
++    int i;
++
++    for (i = 0; i < RSV_FILES; i++)
++        if (Rsv[i].fp == fp)
++            return &Rsv[i];
++    if (!make)
++        return NULL;
++    for (i = 0; i < RSV_FILES; i++)
++        if (Rsv[i].fp == NULL) {
++            Rsv[i].fp = fp;
++            Rsv[i].n  = 0;
++            return &Rsv[i];
++        }
++    return NULL;
++}
++
++static void rsv_free(struct rsv *r)
++{
++    int i;
++
++    for (i = 0; i < r->n; i++)
++        ff_resv_del(r->fp->obj.fs, r->scl[i], r->ncl[i]);
++    r->n  = 0;
++    r->fp = NULL;
++}
++
++static void rsv_close(FIL *file)
++{
++    struct rsv *r = rsv_of(file, 0);
++
++    if (r != NULL)
++        rsv_free(r);
++}
++
++/* the file's clusters (exFAT: what its size covers) */
++static DWORD rsv_have(FIL *file)
++{
++    DWORD csz = (DWORD)file->obj.fs->csize * RSV_SS(file->obj.fs);
++
++    return file->obj.sclust ? (DWORD)((file->obj.objsize + csz - 1) / csz) : 0;
++}
++
++static int fs_reserve(FIL *file, const void *data, unsigned int datalen, void *rdata, unsigned int rdatalen)
++{
++    FATFS *fs = file->obj.fs;
++    DWORD csz = (DWORD)fs->csize * RSV_SS(fs), want, min, hint, scl, got = 0;
++    struct block_device *bd = fatfs_fs_driver_get_mounted_bd_from_index(fs->pdrv);
++    bd_fragment_t *f = (bd_fragment_t *)rdata;
++    int max = rdatalen / sizeof(bd_fragment_t), n, i;
++    struct rsv *r;
++
++    if (data == NULL || datalen < 2 * sizeof(u64) || fs->fs_type != FS_EXFAT || bd == NULL || !(file->flag & FA_WRITE))
++        return -EINVAL;
++    want = (DWORD)((((const u64 *)data)[0] + csz - 1) / csz);
++    min  = (DWORD)((((const u64 *)data)[1] + csz - 1) / csz);
++    if ((r = rsv_of(file, 1)) == NULL)
++        return -ENOMEM;
++    if (r->n > 0)
++        hint = r->scl[r->n - 1] + r->ncl[r->n - 1];
++    else if (file->obj.sclust != 0 && file->obj.stat == 2)
++        hint = file->obj.sclust + rsv_have(file);
++    else
++        hint = 0;	/* (where FatFs last allocated) */
++    scl = ff_find_run(fs, hint, want ? want : 1, min, &got);
++    if (scl == 0xFFFFFFFF)
++        return -EIO;
++    if (scl == 0 || (r->n == RSV_RUNS && scl != hint) || ff_resv_add(fs, scl, got) < 0) {
++        if (r->n == 0)
++            rsv_free(r);
++        return -ENOSPC;
++    }
++    if (r->n > 0 && scl == hint) {
++        r->ncl[r->n - 1] += got;
++    } else {
++        r->scl[r->n] = scl;
++        r->ncl[r->n] = got;
++        r->n++;
++    }
++    /* its fragments: its clusters, then the runs */
++    n = get_frag_list(file, rdata, rdatalen);
++    for (i = 0; i < r->n; i++, n++) {
++        if (n > 0 && n <= max && f[n - 1].sector + f[n - 1].count == clst2sect(fs, r->scl[i]) + bd->sectorOffset) {
++            f[n - 1].count += r->ncl[i] * fs->csize;	/* (it goes on from the one before) */
++            n--;
++        } else if (n < max) {
++            f[n].sector = clst2sect(fs, r->scl[i]) + bd->sectorOffset;
++            f[n].count  = r->ncl[i] * fs->csize;
++        }
++    }
++    return n;
++}
++
++static int fs_commit(FIL *file, const void *data, unsigned int datalen)
++{
++    FATFS *fs = file->obj.fs;
++    DWORD csz = (DWORD)fs->csize * RSV_SS(fs), have, need, take;
++    FSIZE_t size, pos = file->fptr, size0 = file->obj.objsize;
++    struct rsv *r = rsv_of(file, 0);
++    FRESULT res = FR_OK;
++    int final;
++
++    if (data == NULL || datalen < sizeof(u64) + sizeof(u32))
++        return -EINVAL;
++    size  = (FSIZE_t) * (const u64 *)data;
++    final = *(const u32 *)((const u8 *)data + sizeof(u64)) != 0;
++    have  = rsv_have(file);
++    need  = (DWORD)((size + csz - 1) / csz);
++    while (res == FR_OK && have < need && r != NULL && r->n > 0) {
++        take = need - have < r->ncl[0] ? need - have : r->ncl[0];
++        res  = ff_attach(file, r->scl[0], take);
++        if (res != FR_OK)
++            break;
++        ff_resv_del(fs, r->scl[0], take);
++        r->scl[0] += take;
++        r->ncl[0] -= take;
++        if (r->ncl[0] == 0) {
++            int i;
++
++            for (i = 1; i < r->n; i++) {
++                r->scl[i - 1] = r->scl[i];
++                r->ncl[i - 1] = r->ncl[i];
++            }
++            r->n--;
++        }
++        have += take;
++        file->obj.objsize = (FSIZE_t)have * csz;	/* (the size covers what is attached, as exFAT wants) */
++    }
++    if (res == FR_OK && have < need)
++        res = FR_DENIED;	/* more than was reserved: the size as far as it goes */
++    if (res == FR_OK)
++        file->obj.objsize = size > size0 ? size : size0;	/* (never cut here: TRUNCATE does that) */
++    file->flag |= FA_MODIFIED;
++    if (res == FR_OK || res == FR_DENIED) {
++        FRESULT r2 = f_sync(file);
++
++        if (res == FR_OK)
++            res = r2;
++    }
++    fs->winsect = (LBA_t)0 - 1;
++    if (final && r != NULL)
++        rsv_free(r);
++    if (file->fptr != pos)
++        f_lseek(file, pos);
++    return res == FR_OK ? 0 : res == FR_DENIED ? -ENOSPC : -EIO;
++}
 +
 +static int fs_size_op(FIL *file, int cmd, const void *data, unsigned int datalen)
 +{
@@ -42,6 +442,15 @@ diff -ruN a/iop/fs/bdmfs_fatfs/src/fs_driver.c b/iop/fs/bdmfs_fatfs/src/fs_drive
 +        if (data == NULL || datalen < sizeof(u64))
 +            return -EINVAL;
 +        size = (FSIZE_t) * (const u64 *)data;
++        if (rsv_of(file, 0) != NULL) {
++            /* a file with clusters reserved: what is reserved up to size attached first, the rest free again */
++            struct {
++                u64 size;
++                u32 final;
++            } c = {(u64)size, 1};
++
++            fs_commit(file, &c, sizeof(c));
++        }
 +        if (cmd == BDMFS_IOCTL_EXTEND) {
 +            if (size > file->obj.objsize) {
 +                res = f_lseek(file, size);	/* (in write mode: the clusters allocated, the size grown) */
@@ -67,7 +476,7 @@ diff -ruN a/iop/fs/bdmfs_fatfs/src/fs_driver.c b/iop/fs/bdmfs_fatfs/src/fs_drive
  //---------------------------------------------------------------------------
  int fs_ioctl2(iop_file_t *fd, int cmd, void *data, unsigned int datalen, void *rdata, unsigned int rdatalen)
  {
-@@ -789,6 +837,11 @@
+@@ -789,6 +1026,17 @@
          case USBMASS_IOCTL_GET_FRAGLIST:
              ret = get_frag_list(file, rdata, rdatalen);
              break;
@@ -75,6 +484,12 @@ diff -ruN a/iop/fs/bdmfs_fatfs/src/fs_driver.c b/iop/fs/bdmfs_fatfs/src/fs_drive
 +        case BDMFS_IOCTL_TRUNCATE:
 +        case BDMFS_IOCTL_SYNC:
 +            ret = fs_size_op(file, cmd, data, datalen);
++            break;
++        case BDMFS_IOCTL_RESERVE:
++            ret = fs_reserve(file, data, datalen, rdata, rdatalen);
++            break;
++        case BDMFS_IOCTL_COMMIT:
++            ret = fs_commit(file, data, datalen);
 +            break;
          case USBMASS_IOCTL_GET_DEVICE_NUMBER:
          {

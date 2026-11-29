@@ -441,7 +441,7 @@ diff -ruN a/iop/tcpip/tcpips/src/irx_imports.h b/iop/tcpip/tcpips/src/irx_import
 diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 --- a/iop/tcpip/tcpips/src/offload.c
 +++ b/iop/tcpip/tcpips/src/offload.c
-@@ -0,0 +1,3364 @@
+@@ -0,0 +1,3438 @@
 +/*
 + * ps2-smbd's SMB2 offload (not in ps2sdk). For a socket the EE has enabled, ps2ips reads the TCP stream
 + * itself and splits it into SMB2 PDUs (a 4-byte length, the 64-byte header, the command's fixed part).
@@ -556,6 +556,8 @@ diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 +	   a time by bdmfs' EXTEND, truncated to wsize when the file is let go; wgrown once it has been), its
 +	   fragments (wfrags, read again after each growth) */
 +	int wdirect, wgrown, wwrote, wnfrags;
++	int wresv, wnoresv;	/* its clusters reserved by bdmfs' RESERVE (attached by COMMIT); no reserving on its
++				   volume (not exFAT): grown by EXTEND */
 +	u32 wr_error;	/* a WRITE answered before its data was written that then failed: the status, told with the
 +			   file's next WRITE, FLUSH or CLOSE (OFFLOAD_OP_WR_ERROR) */
 +	struct frag wfrags[FRAGS_MAX];
@@ -821,7 +823,11 @@ diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 +	if (Reader.thread >= 0)
 +		return 0;
 +	for (i = 0; i < RING_BUFS; i++) {
-+		if (QueryMaxFreeMemSize() < RING_BUF_SIZE + RING_SLACK + RING_RESERVE)
++		/* RING_RESERVE kept of the IOP's free memory in all, not of its largest block: a PS2_PROF build (some
++		   tables and the trace more) had 354 KiB free, its largest block 155 KiB, and took no buffer at all
++		   (its uploads went through the EE, some 0.5 MB/s) */
++		if (QueryMaxFreeMemSize() < RING_BUF_SIZE + RING_SLACK ||
++		    QueryTotalFreeMemSize() < RING_BUF_SIZE + RING_SLACK + RING_RESERVE)
 +			break;
 +		Ring[i].data = AllocSysMemory(0 /* ALLOC_FIRST */, RING_BUF_SIZE + RING_SLACK, NULL);
 +		if (Ring[i].data == NULL)
@@ -1405,6 +1411,9 @@ diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 +#define BDMFS_IOCTL_EXTEND	0x0101			/* our bdmfs_fatfs (patches/ps2sdk-bdmfs-sizeops.patch) */
 +#define BDMFS_IOCTL_TRUNCATE	0x0102
 +#define BDMFS_IOCTL_SYNC	0x0103
++#define BDMFS_IOCTL_RESERVE	0x0104
++#define BDMFS_IOCTL_COMMIT	0x0105
++#define WRESV_STEP		(1024 * 1024 * 1024)	/* reserved at a time (nothing marked on the drive: free to ask) */
 +static u8 WrBounce[512] __attribute__((aligned(64)));	/* a sector partly written: read, changed, written */
 +
 +/* nsec sectors of f from offset off (a sector boundary) to the drive from buf (dir 1), or into buf (dir 0):
@@ -1532,15 +1541,46 @@ diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 +
 +/* f allocated to cover end (WALLOC_STEP at a time), its fragments read again: 0, or -1 (the drive full, more
 +   fragments than FRAGS_MAX: FatFs writes it from now) */
++static int wd_commit(struct off_file *f, int final);
++
 +static int wd_grow(struct off_file *f, s64 end)
 +{
 +	u64 want = ((u64)end + WALLOC_STEP - 1) & ~(u64)(WALLOC_STEP - 1);
-+	int n;
++	int n, i;
 +
 +	iop_sys_clock_t c0, c1;
 +
 +	GetSystemTime(&c0);
 +	ps2ip_trace_ev(TW_GROW, 0);
++	if (!f->wnoresv) {
++		/* clusters reserved (exFAT): found in the bitmap, nothing written; attached when committed. Growing by
++		   EXTEND wrote a bitmap sector for each cluster, some 165 ms for 8 MiB, with the upload stopped */
++		struct {
++			u64 want, need;
++		} a;
++
++		a.need = end > f->walloc ? (u64)(end - f->walloc) : 1;
++		a.want = a.need > WRESV_STEP ? a.need : WRESV_STEP;
++		n = iomanX_ioctl2(f->fd, BDMFS_IOCTL_RESERVE, &a, sizeof(a), f->wfrags, sizeof(struct frag) * FRAGS_MAX);
++		ps2ip_trace_ev(TW_GROWN, 1);
++		GetSystemTime(&c1);
++		WrStats.grow_us += bench_us(&c0, &c1);
++		WrStats.grows++;
++		if (n > 0 && n <= FRAGS_MAX) {
++			f->wresv = f->wgrown = 1;
++			f->wnfrags = n;
++			f->walloc = 0;
++			for (i = 0; i < n; i++)
++				f->walloc += (s64)f->wfrags[i].count * 512;
++			return f->walloc >= end ? 0 : -1;
++		}
++		if (f->wresv && n != -22 /* EINVAL */)
++			return -1;	/* (the drive full, or too many fragments: FatFs writes it from now) */
++		f->wnoresv = 1;	/* (not exFAT: EXTEND below) */
++		if (f->wresv)
++			wd_commit(f, 1);
++		GetSystemTime(&c0);
++	}
 +	if ((s64)want > f->walloc) {
 +		f->wgrown = 1;
 +		if (iomanX_ioctl2(f->fd, BDMFS_IOCTL_EXTEND, &want, sizeof(want), NULL, 0) < 0)
@@ -1556,6 +1596,29 @@ diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 +		return -1;
 +	f->wnfrags = n;
 +	return 0;
++}
++
++/* f's clusters reserved, as far as written, attached to it (its size wsize, its entry written, FatFs' window
++   dropped); final: the rest of the reservation free again. 0, or a negative errno */
++static int wd_commit(struct off_file *f, int final)
++{
++	struct {
++		u64 size;
++		u32 final;
++	} c;
++	int r;
++
++	if (!f->wresv || f->fd < 0)
++		return 0;
++	c.size = (u64)f->wsize;
++	c.final = (u32)final;
++	r = iomanX_ioctl2(f->fd, BDMFS_IOCTL_COMMIT, &c, sizeof(c), NULL, 0);
++	if (final) {
++		f->wresv = 0;
++		f->walloc = f->wsize;
++		f->wnfrags = 0;	/* (read again at the next write) */
++	}
++	return r;
 +}
 +
 +/* a write past the end leaves its gap as the drive had it, not zeroed: a client writing out of order (a later
@@ -1639,7 +1702,9 @@ diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 +
 +	if (!f->writable || f->fd < 0)
 +		return;
-+	if (f->wgrown && f->walloc != f->wsize) {
++	if (f->wresv)
++		wd_commit(f, 1);	/* (what was written attached, the rest free again) */
++	else if (f->wgrown && f->walloc != f->wsize) {
 +		size = (u64)f->wsize;
 +		iomanX_ioctl2(f->fd, BDMFS_IOCTL_TRUNCATE, &size, sizeof(size), NULL, 0);
 +		f->walloc = f->wsize;
@@ -1814,7 +1879,9 @@ diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 +		f->wwrote = 1;
 +		WrStats.direct += (u32)m;
 +	} else if (f->wdirect) {
-+		/* by FatFs from now: its window may hold a sector written past it */
++		/* by FatFs from now (what was written past it attached first): its window may hold a sector written
++		   past it */
++		wd_commit(f, 1);
 +		f->wdirect = 0;
 +		iomanX_ioctl2(f->fd, BDMFS_IOCTL_SYNC, NULL, 0, NULL, 0);
 +	}
@@ -2000,6 +2067,7 @@ diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 +fail:
 +	/* by FatFs from now (its window may hold a sector written past it), these jobs too */
 +	Wx.active = 0;
++	wd_commit(Wx.f, 1);
 +	Wx.f->wdirect = 0;
 +	iomanX_ioctl2(Wx.f->fd, BDMFS_IOCTL_SYNC, NULL, 0, NULL, 0);
 +	wr_complete(Wx.m, 0, Wx.f, &Wx.sg);
@@ -2047,6 +2115,7 @@ diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 +	while (Wx.active)
 +		wx_run(0);
 +	if (f->wdirect && wd_grow(f, end) < 0) {
++		wd_commit(f, 1);
 +		f->wdirect = 0;
 +		iomanX_ioctl2(f->fd, BDMFS_IOCTL_SYNC, NULL, 0, NULL, 0);
 +	}
@@ -2870,7 +2939,9 @@ diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 +		   dropped when written past FatFs (it may hold an old sector); its size as written, not FatFs' (the
 +		   clusters allocated ahead count in that) */
 +		wr_wait(s);
-+		if (f->wwrote || f->wgrown)
++		if (f->wresv)
++			wd_commit(f, 0);	/* (FatFs reads it: what was written attached) */
++		else if (f->wwrote || f->wgrown)
 +			iomanX_ioctl2(f->fd, BDMFS_IOCTL_SYNC, NULL, 0, NULL, 0);
 +		if (f->wdirect || f->wgrown) {
 +			if (offset >= f->wsize) {
@@ -3592,6 +3663,7 @@ diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 +		f->writable = (a->flags & OFFLOAD_FILE_WRITABLE) && (a->fd < 0 || WriterStart() == 0);
 +		/* written past FatFs: on an ATA drive, with atad's non-blocking commands there */
 +		f->wdirect = f->wgrown = f->wwrote = f->wnfrags = 0;
++		f->wresv = f->wnoresv = 0;
 +		f->wr_error = 0;
 +		f->wsize = f->walloc = 0;
 +		if (f->writable && a->fd >= 0 && ata_nb_find() == 0 && file_dev(a->fd, &f->dev) == 0 &&
@@ -3701,6 +3773,7 @@ diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 +		result = 0;
 +		if (f && f->writable) {
 +			wr_wait(pkt->socket);
++			wd_commit(f, 0);	/* (a FLUSH: the file's entry as written, on the drive) */
 +			result = (int)f->wr_error;
 +			f->wr_error = 0;
 +		}
@@ -3728,6 +3801,7 @@ diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 +				f->wsize = f->walloc = (s64)size;
 +				f->wnfrags = 0;	/* (read again at the next write) */
 +				f->wgrown = 0;
++				f->wresv = 0;	/* (bdmfs attached what was reserved up to size, let the rest go) */
 +				f->wwrote = 1;
 +				result = 0;
 +			}
