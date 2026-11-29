@@ -18,6 +18,7 @@
 #include <fcntl.h>
 #include <malloc.h>
 #include <stdarg.h>
+#include <time.h>
 
 #include <kernel.h>
 #include <debug.h>
@@ -1236,6 +1237,240 @@ void ps2_offload_connection(int fd)
 		         (unsigned long)f[8], (unsigned long)f[9], (unsigned long)f[10], (unsigned long)f[11]);
 }
 
+/* ---- tables of segment sums (ps2ips' SUMS_*): for a large file that does not change (a DVD image), the TCP sum of
+   each SUMS_STEP bytes of it from SUMS_PHASE on, the data of the IOP's segments on its grid (ps2ip-nm), so that
+   its READs are sent without summing their data on the IOP. .NAME.smbdsum beside the file: a header (magic, step,
+   phase, the file's size and modification time, the count of whole cells), then a little-endian u16 per cell,
+   the one's complement sum of the cell's bytes as 16-bit words, byte 2i the low byte (as ps2ip_chksum()). Made
+   here by a thread of low priority, while no file is open on the IOP (its reads would hold up the IOP's). ---- */
+#define SUMS_STEP 1460
+#define SUMS_PHASE 2
+#define SUMS_HDR 64
+#define SUMS_MIN_SIZE (32 * 1024 * 1024)
+#define SUMS_QUEUE 8
+#define SUMS_CHUNK (256 * 1024)
+#define SUMS_IDLE_S 5 /* no file open on the IOP for this long before building */
+extern void *_gp;
+
+static char sums_queue[SUMS_QUEUE][256];
+static int sums_queued;
+static volatile int sums_open_files;	/* files registered with the IOP now */
+static volatile time_t sums_last_open;	/* when one was last */
+static int sums_thread_started;
+static unsigned char sums_stack[16 * 1024] __attribute__((aligned(16)));
+
+/* path's table's name (".BASE.smbdsum" in its folder), with suffix: 0, or -1 when it does not fit */
+static int sums_name(const char *path, const char *suffix, char *out, size_t size)
+{
+	const char *slash = strrchr(path, '/'), *colon = strrchr(path, ':');
+	const char *base = (slash != NULL && (colon == NULL || slash > colon)) ? slash + 1 : colon != NULL ? colon + 1 : path;
+	int n = snprintf(out, size, "%.*s.%s.smbdsum%s", (int)(base - path), path, base, suffix);
+
+	return (n < 0 || (size_t)n >= size) ? -1 : 0;
+}
+
+int ps2_sums_hidden(const char *name)
+{
+	size_t n = strlen(name);
+
+	return name[0] == '.' && ((n > 8 && !strcmp(name + n - 8, ".smbdsum")) || (n > 12 && !strcmp(name + n - 12, ".smbdsum.tmp")));
+}
+
+void ps2_sums_drop(const char *path)
+{
+	char t[300];
+
+	if (sums_name(path, "", t, sizeof(t)) == 0)
+		unlink(t);
+}
+
+void ps2_sums_renamed(const char *from, const char *to)
+{
+	char a[300], b[300];
+	struct stat st;
+
+	if (sums_name(from, "", a, sizeof(a)) == 0 && stat(a, &st) == 0) {
+		if (sums_name(to, "", b, sizeof(b)) == 0 && rename(a, b) == 0)
+			return;
+		unlink(a);
+	}
+}
+
+static void sums_header(uint32_t h[SUMS_HDR / 4], const struct stat *st)
+{
+	uint64_t size = (uint64_t)st->st_size, mtime = (uint64_t)st->st_mtime;
+
+	memset(h, 0, SUMS_HDR);
+	memcpy(&h[0], "SMBDSUM1", 8);
+	h[2] = SUMS_STEP;
+	h[3] = SUMS_PHASE;
+	h[4] = (uint32_t)size;
+	h[5] = (uint32_t)(size >> 32);
+	h[6] = (uint32_t)mtime;
+	h[7] = (uint32_t)(mtime >> 32);
+	h[8] = size > SUMS_PHASE ? (uint32_t)((size - SUMS_PHASE) / SUMS_STEP) : 0;
+}
+
+/* 1 when path has its table and it is the file's as it is now */
+static int sums_valid(const char *path)
+{
+	uint32_t want[SUMS_HDR / 4], have[SUMS_HDR / 4];
+	char t[300];
+	struct stat st, ts;
+	int fd, ok = 0;
+
+	if (stat(path, &st) < 0 || sums_name(path, "", t, sizeof(t)) < 0 || stat(t, &ts) < 0)
+		return 0;
+	sums_header(want, &st);
+	if ((uint64_t)ts.st_size != SUMS_HDR + 2 * (uint64_t)want[8] || (fd = open(t, O_RDONLY)) < 0)
+		return 0;
+	ok = read(fd, have, SUMS_HDR) == SUMS_HDR && !memcmp(want, have, SUMS_HDR);
+	close(fd);
+	return ok;
+}
+
+/* the sum of n bytes (even) at p (2-byte aligned), as 16-bit little-endian words, folded later */
+static uint32_t sums_words(const unsigned char *p, uint32_t n)
+{
+	const uint16_t *w = (const uint16_t *)(const void *)p;
+	uint32_t s = 0, i;
+
+	for (i = 0; i + 4 <= n / 2; i += 4)
+		s += (uint32_t)w[i] + w[i + 1] + w[i + 2] + w[i + 3];
+	for (; i < n / 2; i++)
+		s += w[i];
+	return s;
+}
+
+static uint16_t sums_fold(uint32_t s)
+{
+	s = (s >> 16) + (s & 0xffff);
+	s = (s >> 16) + (s & 0xffff);
+	return (uint16_t)s;
+}
+
+/* while a file is open on the IOP (or was lately), wait */
+static void sums_wait_idle(void)
+{
+	while (sums_open_files > 0 || time(NULL) - sums_last_open < SUMS_IDLE_S)
+		sleep(1);
+}
+
+/* path's table made (into .tmp, renamed at the end): 0, or -1 */
+static int sums_build(const char *path)
+{
+	static unsigned char buf[SUMS_CHUNK] __attribute__((aligned(64)));
+	static uint16_t out[2048];
+	uint32_t h[SUMS_HDR / 4], cell = 0, outn = 0, count, made = 0;
+	uint64_t pos = 0;
+	char t[300], tmp[300];
+	struct stat st, after;
+	int fd, od = -1, ok = 0;
+	ssize_t n;
+
+	if (sums_name(path, "", t, sizeof(t)) < 0 || sums_name(path, ".tmp", tmp, sizeof(tmp)) < 0 ||
+	    (fd = open(path, O_RDONLY)) < 0)
+		return -1;
+	if (fstat(fd, &st) < 0 || st.st_size < SUMS_MIN_SIZE)
+		goto out;
+	sums_header(h, &st);
+	count = h[8];
+	unlink(tmp);
+	if ((od = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0666)) < 0 || write(od, h, SUMS_HDR) != SUMS_HDR)
+		goto out;
+	/* each cell's words; chunks of an even size from an even place: no word is split between them */
+	while (made < count && (n = read(fd, buf, SUMS_CHUNK)) > 0) {
+		uint32_t i = 0;
+
+		if (pos < SUMS_PHASE)
+			i = (uint32_t)(SUMS_PHASE - pos);
+		while (i + 1 < (uint32_t)n && made < count) {
+			uint32_t in_cell = (uint32_t)((pos + i - SUMS_PHASE) % SUMS_STEP);
+			uint32_t take = SUMS_STEP - in_cell;
+
+			if (take > (uint32_t)n - i)
+				take = ((uint32_t)n - i) & ~1u;
+			cell += sums_words(buf + i, take);
+			i += take;
+			if (in_cell + take == SUMS_STEP) {
+				out[outn++] = sums_fold(cell);
+				cell = 0;
+				made++;
+				if (outn == sizeof(out) / sizeof(out[0])) {
+					if (write(od, out, outn * 2) != (ssize_t)(outn * 2))
+						goto out;
+					outn = 0;
+				}
+			}
+		}
+		pos += (uint64_t)n;
+		if (cell > 0x7fffffff)
+			cell = sums_fold(cell);
+		sums_wait_idle();	/* (a client reading meanwhile: its reads first) */
+	}
+	if (outn > 0 && write(od, out, outn * 2) != (ssize_t)(outn * 2))
+		goto out;
+	ok = made == count && fstat(fd, &after) == 0 && after.st_size == st.st_size && after.st_mtime == st.st_mtime;
+out:
+	close(fd);
+	if (od >= 0)
+		close(od);
+	if (ok) {
+		unlink(t);
+		ok = rename(tmp, t) == 0;
+	}
+	if (!ok)
+		unlink(tmp);
+	smbd_log("table of segment sums for %s: %s (%lu cells)", path, ok ? "made" : "not made", (unsigned long)made);
+	return ok ? 0 : -1;
+}
+
+static void sums_thread(void *arg)
+{
+	(void)arg;
+	for (;;) {
+		char path[256];
+
+		sums_wait_idle();
+		if (sums_queued == 0) {
+			sleep(2);
+			continue;
+		}
+		snprintf(path, sizeof(path), "%s", sums_queue[0]);
+		memmove(sums_queue[0], sums_queue[1], sizeof(sums_queue[0]) * (SUMS_QUEUE - 1));
+		sums_queued--;
+		if (!sums_valid(path))
+			sums_build(path);
+	}
+}
+
+void ps2_sums_want(const char *path)
+{
+	int i;
+
+	if (strncmp(path, "ata", 3) != 0 || strlen(path) >= sizeof(sums_queue[0]))
+		return;
+	for (i = 0; i < sums_queued; i++)
+		if (!strcmp(sums_queue[i], path))
+			return;
+	if (sums_queued == SUMS_QUEUE)
+		return;
+	snprintf(sums_queue[sums_queued++], sizeof(sums_queue[0]), "%s", path);
+	if (!sums_thread_started) {
+		ee_thread_t th;
+		int tid;
+
+		memset(&th, 0, sizeof(th));
+		th.func = (void *)sums_thread;
+		th.stack = sums_stack;
+		th.stack_size = sizeof(sums_stack);
+		th.gp_reg = &_gp;
+		th.initial_priority = 100;	/* below the server's: it runs while the server waits */
+		if ((tid = CreateThread(&th)) >= 0 && StartThread(tid, NULL) >= 0)
+			sums_thread_started = 1;
+	}
+}
+
 int ps2_offload_register(int sock, const uint8_t file_id[16], uint64_t session_id, uint32_t tree_id, int fd,
                          const char *path, int writable)
 {
@@ -1270,8 +1505,21 @@ int ps2_offload_register(int sock, const uint8_t file_id[16], uint64_t session_i
 	}
 	if (fd >= 0 && (a.fd = ps2sdk_get_iop_fd(fd)) < 0)
 		return -1; /* not a file of the IOP's iomanX */
+	/* a file on the hard drive read whole: its table of segment sums, or one made later */
+	if (a.path[0] && !strncmp(a.path, "ata", 3)) {
+		if (sums_valid(a.path))
+			a.flags |= 2; /* OFFLOAD_FILE_SUMS */
+		else {
+			struct stat st;
+
+			if (stat(a.path, &st) == 0 && st.st_size >= SUMS_MIN_SIZE)
+				ps2_sums_want(a.path);
+		}
+	}
 	if (s < 0 || ps2ip_offload(OFFLOAD_OP_REGISTER, s, &a, sizeof(a)) < 0)
 		return -1;
+	sums_open_files++;
+	sums_last_open = time(NULL);
 	return 0;
 }
 
@@ -1281,10 +1529,10 @@ int ps2_offload_register(int sock, const uint8_t file_id[16], uint64_t session_i
 struct offload_bench {
 	uint32_t state, step, size;
 	int32_t error;
-	uint32_t chunk[4], us[8], cpu_ns[6], nb_us;
+	uint32_t chunk[4], us[8], cpu_ns[12], nb_us;
 	int32_t nb_status;
-	uint32_t nb_phase, nb_count;
-	char dir[200];
+	uint32_t nb_phase, nb_count, ee_buf;
+	char dir[172];
 };
 
 /* The test's progress on the screen, read straight from the IOP's memory (the EE sees it at 0xbc000000): if the
@@ -1336,6 +1584,60 @@ static void bench_watch(void *arg)
 	ExitDeleteThread();
 }
 
+/* The EE's side of the drive test: what checksumming a read's data on the EE would cost. 32 KiB read straight from
+   the IOP's memory (kernel space, uncached, over the bus to the IOP), the same summed in the EE's own memory
+   (cached), and a buffer for the IOP to time a 32 KiB SIF DMA into. Times in ns, by the CPU's cycle counter. */
+static unsigned char bench_ee_buf[32768] __attribute__((aligned(64)));
+static uint32_t bench_ee_iop_ns, bench_ee_sum_ns;
+
+static inline uint32_t ee_cycles(void)
+{
+	uint32_t c;
+
+	__asm__ volatile("mfc0 %0, $9" : "=r"(c));
+	return c;
+}
+
+static uint32_t ee_sum32(const volatile uint32_t *p, int words)
+{
+	uint32_t s = 0, c = 0;
+	int i;
+
+	for (i = 0; i < words; i += 4) {
+		uint32_t w0 = p[i], w1 = p[i + 1], w2 = p[i + 2], w3 = p[i + 3];
+
+		s += w0; c += s < w0;
+		s += w1; c += s < w1;
+		s += w2; c += s < w2;
+		s += w3; c += s < w3;
+	}
+	return s + c;
+}
+
+static void bench_ee(void)
+{
+	volatile uint32_t sink;
+	uint32_t t0, t1, user = (get_mips_cop_reg(0, COP0_REG_Status) >> 3) & 3;
+
+	/* the IOP's memory, 1 MiB in (whatever is there): kernel mode, as the watcher found */
+	DI();
+	ee_kmode_enter();
+	t0 = ee_cycles();
+	sink = ee_sum32((const volatile uint32_t *)0xbc100000u, 8192);
+	t1 = ee_cycles();
+	if (user)
+		ee_kmode_exit();
+	EI();
+	bench_ee_iop_ns = (uint32_t)((uint64_t)(t1 - t0) * 1000000 / 294912);
+	/* the EE's own memory, cached (a second pass: the first fills the cache) */
+	sink = ee_sum32((const volatile uint32_t *)(void *)bench_ee_buf, 8192);
+	t0 = ee_cycles();
+	sink = ee_sum32((const volatile uint32_t *)(void *)bench_ee_buf, 8192);
+	t1 = ee_cycles();
+	bench_ee_sum_ns = (uint32_t)((uint64_t)(t1 - t0) * 1000000 / 294912);
+	(void)sink;
+}
+
 void ps2_bench_start(const char *path)
 {
 	struct offload_bench b;
@@ -1351,6 +1653,9 @@ void ps2_bench_start(const char *path)
 	if (slash == NULL || (size_t)(slash - path) >= sizeof(b.dir))
 		return;
 	memcpy(b.dir, path, (size_t)(slash - path));
+	bench_ee();
+	FlushCache(0);
+	b.ee_buf = (uint32_t)(uintptr_t)bench_ee_buf & 0x1fffffffu;
 	if (ps2ip_offload(OFFLOAD_OP_BENCH, 0, &b, sizeof(b)) < 0) {
 		smbd_log("drive test: not started (one runs already)");
 		return;
@@ -1376,7 +1681,7 @@ void ps2_bench_text(unsigned char *buf, size_t len, unsigned long long offset)
 {
 	static const char *const what[2] = { "write", "read" };
 	struct offload_bench b;
-	char text[1024];
+	char text[1536];
 	size_t used = 0, i;
 
 	memset(&b, 0, sizeof(b));
@@ -1412,6 +1717,25 @@ void ps2_bench_text(unsigned char *buf, size_t len, unsigned long long offset)
 			                         "DelayThread(100) %lu, clock read %lu, interrupts off+on %lu, memcpy 32 KiB %lu\n",
 			                         (unsigned long)b.cpu_ns[0], (unsigned long)b.cpu_ns[1], (unsigned long)b.cpu_ns[2],
 			                         (unsigned long)b.cpu_ns[3], (unsigned long)b.cpu_ns[4], (unsigned long)b.cpu_ns[5]);
+		if (b.cpu_ns[6] && used < sizeof(text))
+			used += (size_t)snprintf(text + used, sizeof(text) - used,
+			                         "IOP, 32 KiB: TCP checksum lined up %lu ns (%lu kB/s), from 2 mod 4 %lu ns, copy with "
+			                         "checksum into frames %lu ns (%lu kB/s); SPEED register read %lu ns\n",
+			                         (unsigned long)b.cpu_ns[6],
+			                         (unsigned long)(b.cpu_ns[6] ? 32768ull * 1000000000 / 1024 / b.cpu_ns[6] : 0),
+			                         (unsigned long)b.cpu_ns[7], (unsigned long)b.cpu_ns[8],
+			                         (unsigned long)(b.cpu_ns[8] ? 32120ull * 1000000000 / 1024 / b.cpu_ns[8] : 0),
+			                         (unsigned long)b.cpu_ns[9]);
+		if (used < sizeof(text))
+			used += (size_t)snprintf(text + used, sizeof(text) - used,
+			                         "EE, 32 KiB: summed from the IOP's memory %lu ns (%lu kB/s), summed in its own "
+			                         "memory %lu ns (%lu kB/s); SIF DMA from the IOP %lu ns (%lu kB/s)\n",
+			                         (unsigned long)bench_ee_iop_ns,
+			                         (unsigned long)(bench_ee_iop_ns ? 32000000000ull / bench_ee_iop_ns : 0),
+			                         (unsigned long)bench_ee_sum_ns,
+			                         (unsigned long)(bench_ee_sum_ns ? 32000000000ull / bench_ee_sum_ns : 0),
+			                         (unsigned long)b.cpu_ns[10],
+			                         (unsigned long)(b.cpu_ns[10] ? 32000000000ull / b.cpu_ns[10] : 0));
 		if (b.error && used < sizeof(text))
 			used += (size_t)snprintf(text + used, sizeof(text) - used, "error %ld after %lu passes\n",
 			                         (long)b.error, (unsigned long)b.step);
@@ -1425,9 +1749,12 @@ void ps2_bench_text(unsigned char *buf, size_t len, unsigned long long offset)
 void ps2_offload_unregister(int sock, const uint8_t file_id[16])
 {
 	uint8_t arg[16];
-	uint32_t st[6], b[18] = { 0 }; /* ps2ips' offload_stats; ps2ip-nm's bulk counters */
+	uint32_t st[11] = { 0 }, b[41] = { 0 }; /* ps2ips' offload_stats; ps2ip-nm's bulk counters, the SMAP driver's timing */
 	int s = ps2sdk_get_iop_fd(sock);
 
+	if (sums_open_files > 0)
+		sums_open_files--; /* (also when the connection is gone) */
+	sums_last_open = time(NULL);
 	if (s < 0)
 		return;
 	memcpy(arg, file_id, 16);
@@ -1436,14 +1763,40 @@ void ps2_offload_unregister(int sock, const uint8_t file_id[16])
 	    ps2ip_offload(OFFLOAD_OP_BULK, s, b, sizeof(b)) == 0)
 		smbd_log("offload on socket %d: %lu READs answered on the IOP (%lu KiB), %lu WRITEs taken (%lu KiB), %lu "
 		         "PDUs to the EE, %lu drive errors; bulk: %lu segments in %lu ms, %lu of %lu pure ACKs taken, %lu "
-		         "sent again, %lu timeouts, %lu waits for the drive; received past lwIP: %lu segments, %lu ACKs, %lu "
+		         "sent again, %lu timeouts, %lu waits for the drive, %lu sent from where the data lies; received past lwIP: %lu segments, %lu ACKs, %lu "
 		         "dropped, %lu window updates, %lu frames to lwIP, %lu copied in, %lu waits for room",
 		         sock, (unsigned long)st[0], (unsigned long)st[1], (unsigned long)st[4], (unsigned long)st[5],
 		         (unsigned long)st[2], (unsigned long)st[3],
 		         (unsigned long)b[3], (unsigned long)b[6] / 1000, (unsigned long)b[1], (unsigned long)b[0],
-		         (unsigned long)b[7], (unsigned long)b[8], (unsigned long)b[10], (unsigned long)b[11],
+		         (unsigned long)b[7], (unsigned long)b[8], (unsigned long)b[10], (unsigned long)b[18],
+		         (unsigned long)b[11],
 		         (unsigned long)b[12], (unsigned long)b[13], (unsigned long)b[14], (unsigned long)b[15],
 		         (unsigned long)b[16], (unsigned long)b[17]);
+	/* the bulk sends' time (16-cycle units of 36.864 MHz: / 2304 is ms) */
+	if (smbd_trace && b[3] != 0)
+		smbd_log("bulk send time, ms: polling Rx %lu, drive pump %lu, building segments %lu, to the SMAP %lu, "
+		         "idle (window full) %lu, waiting for data %lu",
+		         (unsigned long)(b[19] / 2304), (unsigned long)(b[20] / 2304), (unsigned long)(b[21] / 2304),
+		         (unsigned long)(b[22] / 2304), (unsigned long)(b[23] / 2304), (unsigned long)(b[24] / 2304));
+	if (smbd_trace && b[3] != 0)
+		smbd_log("SMAP driver time, ms: Tx DMA finish wait %lu (%lu of the finishes waited), its PIO tail and BD %lu, "
+		         "sent BDs freed %lu, netman's queue %lu, next DMA started %lu, SmapTxDirect whole %lu, Rx handled %lu",
+		         (unsigned long)(b[25] / 2304), (unsigned long)b[32], (unsigned long)(b[26] / 2304),
+		         (unsigned long)(b[27] / 2304), (unsigned long)(b[28] / 2304), (unsigned long)(b[29] / 2304),
+		         (unsigned long)(b[30] / 2304), (unsigned long)(b[31] / 2304));
+	if (smbd_trace && b[3] != 0)
+		smbd_log("bulk send loop: %lu passes, %lu only waiting for the SMAP (%lu ms), %lu segments the FIFO had no room for; "
+		         "%lu segments summed by the file's table (%lu taken from tables in all, %lu table reads, %lu READs "
+		         "a table could not serve)",
+		         (unsigned long)b[33], (unsigned long)b[34], (unsigned long)(b[35] / 2304), (unsigned long)b[36],
+		         (unsigned long)b[37], (unsigned long)st[6], (unsigned long)st[7], (unsigned long)st[8]);
+	if (smbd_trace && b[3] != 0)
+		smbd_log("bulk send passes whole %lu ms (of %lu ms sending), the source's release %lu ms, data ready %lu ms",
+		         (unsigned long)(b[38] / 2304), (unsigned long)b[6] / 1000, (unsigned long)(b[39] / 2304),
+		         (unsigned long)(b[40] / 2304));
+	if (smbd_trace)
+		smbd_log("IOP memory: largest free block %lu KiB, %lu KiB free in all", (unsigned long)st[9] / 1024,
+		         (unsigned long)st[10] / 1024);
 }
 #endif
 
@@ -1456,6 +1809,17 @@ void ps2_offload_unregister(int sock, const uint8_t file_id[16])
    to it; the screen's colour shows how far it got (magenta: the file could not be loaded). */
 void ps2_exec(const char *path)
 {
+#ifdef SMBD_PS2_OFFLOAD
+	uint32_t m[4] = { 0 };
+
+	/* ps2ips' buffers given up first: the loader loads the program through the IOP as it is now, and an exec
+	   after reads (the ring, the other buffers taken) has failed back to the browser */
+	if (ps2ip_offload(8 /* OFFLOAD_OP_RELEASE */, 0, m, sizeof(m)) == 0)
+		smbd_log("IOP memory before running it: largest free block %lu KiB, %lu KiB in all; after ps2ips let go of "
+		         "its buffers %lu KiB, %lu KiB",
+		         (unsigned long)m[0] / 1024, (unsigned long)m[1] / 1024, (unsigned long)m[2] / 1024,
+		         (unsigned long)m[3] / 1024);
+#endif
 	smbd_log("running %s", path);
 	sbv_patch_disable_prefix_check();
 	LoadELFFromFile(path, 0, NULL);

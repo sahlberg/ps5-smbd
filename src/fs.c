@@ -64,6 +64,7 @@ struct handle {
 #ifdef SMBD_PS2_OFFLOAD
 	int offload_sock; /* the IOP answers this file's READs on this socket (-1: it does not) */
 	smb2_file_id offload_fid;
+	int sums_dirty; /* opened for writing: its table of segment sums dropped, wanted again at the close */
 #endif
 	char path[PATH_MAX];
 	/* directory listing state */
@@ -655,6 +656,8 @@ static int open_file(struct smb2_server *srvr, struct smb2_context *smb2, struct
 			return reply(smb2, SMB2_CREATE, status_of(errno));
 #ifdef SMBD_PS2_OFFLOAD
 		read_only = flags == O_RDONLY;
+		if (!read_only)
+			ps2_sums_drop(path); /* its sums are not the file's from now */
 #endif
 		if (!exists)
 			fchmod(fd, FILE_MODE);
@@ -688,6 +691,9 @@ static int open_file(struct smb2_server *srvr, struct smb2_context *smb2, struct
 		share_device(share, &h->device); /* request_share just found it there */
 	h->delete_on_close = (req->create_options & SMB2_FILE_DELETE_ON_CLOSE) != 0;
 	snprintf(h->path, sizeof(h->path), "%s", path);
+#ifdef SMBD_PS2_OFFLOAD
+	h->sums_dirty = !h->is_dir && !read_only;
+#endif
 #ifdef _EE
 	{
 		const char *base = strrchr(path, '/');
@@ -769,9 +775,26 @@ static int close_file(struct smb2_server *srvr, struct smb2_context *smb2, struc
 		}
 		if ((h->is_dir ? rmdir(h->path) : unlink(h->path)) < 0)
 			smbd_log("delete of %s failed: %s", h->path, strerror(errno));
+#ifdef SMBD_PS2_OFFLOAD
+		else if (!h->is_dir)
+			ps2_sums_drop(h->path);
+		h->sums_dirty = 0;
+#endif
 	}
+
 	if (smbd_trace)
 		smbd_log("close %s (handle %d)", h->path, (int)(h - c->handles));
+#ifdef SMBD_PS2_OFFLOAD
+	if (h->sums_dirty) {
+		/* written: its table of segment sums made anew, once the file is closed (its size and time final) */
+		char written[PATH_MAX];
+
+		snprintf(written, sizeof(written), "%s", h->path);
+		handle_free(h);
+		ps2_sums_want(written);
+		return 0;
+	}
+#endif
 	handle_free(h);
 	return 0;
 }
@@ -1210,6 +1233,10 @@ static int query_directory(struct smb2_server *srvr, struct smb2_context *smb2,
 				break;
 			if (!strcmp(d->d_name, ".") || !strcmp(d->d_name, ".."))
 				continue;
+#ifdef SMBD_PS2_OFFLOAD
+			if (ps2_sums_hidden(d->d_name))
+				continue; /* a file's table of segment sums (src/ps2.c) */
+#endif
 			snprintf(name, sizeof(name), "%s", d->d_name);
 		}
 		if (!match(h->pattern, name))
@@ -1658,6 +1685,10 @@ static int set_info(struct smb2_server *srvr, struct smb2_context *smb2, struct 
 		if (rename(h->path, to) < 0)
 			return reply(smb2, SMB2_SET_INFO, status_of(errno));
 		smbd_log("renamed %s -> %s", h->path, to);
+#ifdef SMBD_PS2_OFFLOAD
+		if (!h->is_dir)
+			ps2_sums_renamed(h->path, to);
+#endif
 		snprintf(h->path, sizeof(h->path), "%s", to);
 		return 0;
 	}

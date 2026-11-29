@@ -55,6 +55,13 @@ void ps2_offload_unregister(int sock, const uint8_t file_id[16]); /* before the 
    as text, len bytes from offset, padded with spaces */
 void ps2_bench_start(const char *path);
 void ps2_bench_text(unsigned char *buf, size_t len, unsigned long long offset);
+/* A large file's table of segment sums (.NAME.smbdsum beside it, made in the background when no file is open on
+   the IOP): the IOP sends the file's READs without summing their data. Its name hidden from listings; dropped
+   when the file is opened for writing or deleted, renamed with it; wanted again after a write. */
+int ps2_sums_hidden(const char *name);
+void ps2_sums_drop(const char *path);
+void ps2_sums_renamed(const char *from, const char *to);
+void ps2_sums_want(const char *path);
 #endif
 int share_available(int index);
 /* 1 and the device a share's folder is on, or 0 when the share is not there now (a device may be 0) */

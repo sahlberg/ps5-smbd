@@ -51,9 +51,16 @@ Build options besides the address:
   adapter itself and acknowledges them, past lwIP, the window set by its free buffers. Otherwise the TCP receive
   window is 12 segments, what the adapter's receive buffer holds. Made for one client on one connection:
   one IOP thread answers the READs of all connections, so while it waits for a slow drive the others wait too.
+  On the fat PS2's hard drive (exFAT `ata0`) the sending drives the drive itself between frames, without
+  waiting (`patches/ps2sdk-atad-nb.patch`): about 5.3 MB/s, and about 7.2 MB/s for a large file that has a table
+  of its segments' checksums. The table (`.NAME.smbdsum` beside the file, hidden from listings) is made in the
+  background once no file is open, for files of 32 MiB or more on `ata0` that are read or written (DVD images);
+  the IOP then sends their data without summing it. Writing to the file drops its table, and closing it makes
+  a new one; renaming or deleting the file renames or deletes its table.
 - `PS2_EXEC=1` (testing): a new build can be started from the network. Upload it to a share as
   `smbd-exec-NAME.elf` and read it, or log in as user `smbd-exec-NAME`; user `smbd-reload` starts
-  `usb0:/ps2-smbd.elf`. No password is asked, so leave it out of a build for everyday use.
+  `usb0:/ps2-smbd.elf`. No password is asked, so leave it out of a build for everyday use. (With
+  `PS2_OFFLOAD`, the IOP's read-ahead buffers are freed first: the loader needs the IOP's memory.)
 - Files named `smbd-null*` read back as zeros and drop what is written to them, without using the drive,
   to time the network alone in either direction. A file named `smbd-memlog*` (64 KiB, say) reads back as the
   newest part of the log, which is also kept in memory. With `PS2_OFFLOAD`, writing a file named `smbd-bench*`
