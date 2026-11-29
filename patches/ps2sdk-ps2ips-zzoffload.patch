@@ -40,12 +40,15 @@ data of a SIF command as soon as the buffer is full, back the same way before th
 past the end zeroes the gap first (the clusters allocated ahead hold old data).
 Queued WRITE buffers that go on from each other in a file are written with one ATA command (up to 4, 256
 sectors).
+WRITEs are answered once their data is all here, before it is written (write-back): a write that fails then is
+the file's error, told with its next WRITE, FLUSH or CLOSE (OFFLOAD_OP_WR_ERROR); READs of the file answered here
+wait for its writes. OFFLOAD_OP_TRACE reads out ps2ip-nm's event trace (PS2_PROF builds) for the EE.
 Applies after the other ps2sdk-ps2ips-* patches.
 
 diff -ruN a/common/include/ps2ip_rpc.h b/common/include/ps2ip_rpc.h
 --- a/common/include/ps2ip_rpc.h
 +++ b/common/include/ps2ip_rpc.h
-@@ -46,6 +46,106 @@
+@@ -46,6 +46,111 @@
      PS2IPS_ID_COUNT
  };
  
@@ -71,6 +74,11 @@ diff -ruN a/common/include/ps2ip_rpc.h b/common/include/ps2ip_rpc.h
 +					   sends it back with OFFLOAD_EE_SHIFT_DONE */
 +#define OFFLOAD_EE_SHIFT_CMD	0x80000017
 +#define OFFLOAD_EE_SHIFT_DONE	0x80000018
++#define OFFLOAD_OP_WR_ERROR	13	/* a writable file's WRITEs written: the status of one that failed after it was
++					   answered (WRITEs are answered once their data is on the IOP), cleared; arg its FileId */
++#define OFFLOAD_OP_TRACE	12	/* ps2ip-nm's event trace (PS2_PROF builds): arg's u32 the first event wanted;
++					   arg becomes up to 38 events (two u32 each), the result how many. 0xffffffff:
++					   emptied and armed */
 +#define OFFLOAD_OP_RELEASE	8	/* before the EE runs another program: the read-ahead ring and the other buffers
 +					   freed (the IOP's loader needs the memory), files read ahead no more; arg becomes
 +					   u32[4]: the largest free block and the free memory in all, before and after */
@@ -236,7 +244,7 @@ diff -ruN a/iop/tcpip/tcpips/Makefile b/iop/tcpip/tcpips/Makefile
 diff -ruN a/iop/tcpip/tcpips/src/bulk_min.h b/iop/tcpip/tcpips/src/bulk_min.h
 --- a/iop/tcpip/tcpips/src/bulk_min.h
 +++ b/iop/tcpip/tcpips/src/bulk_min.h
-@@ -0,0 +1,57 @@
+@@ -0,0 +1,63 @@
 +/* ps2-smbd's bulk path in our ps2ip-nm.irx (exports 58, 59 of its ps2ip table; not in ps2sdk) */
 +#ifndef BULK_MIN_H
 +#define BULK_MIN_H
@@ -292,6 +300,12 @@ diff -ruN a/iop/tcpip/tcpips/src/bulk_min.h b/iop/tcpip/tcpips/src/bulk_min.h
 +extern unsigned short ps2ip_chksum_copy(void *dst, const void *src, unsigned short len);
 +#define I_ps2ip_chksum DECLARE_IMPORT(62, ps2ip_chksum)
 +#define I_ps2ip_chksum_copy DECLARE_IMPORT(63, ps2ip_chksum_copy)
++/* ps2-smbd's event trace (BULK_PROF builds of ps2ip-nm: no-ops otherwise): an event; n events from idx (two u32 each,
++   how many), idx 0xffffffff: emptied and armed (it records from some 30000 received segments on) */
++extern void ps2ip_trace_ev(u32 ev, u32 arg);
++extern u32 ps2ip_trace_get(u32 idx, u32 *out, u32 n);
++#define I_ps2ip_trace_ev DECLARE_IMPORT(64, ps2ip_trace_ev)
++#define I_ps2ip_trace_get DECLARE_IMPORT(65, ps2ip_trace_get)
 +
 +#endif
 diff -ruN a/iop/tcpip/tcpips/src/imports.lst b/iop/tcpip/tcpips/src/imports.lst
@@ -316,7 +330,7 @@ diff -ruN a/iop/tcpip/tcpips/src/imports.lst b/iop/tcpip/tcpips/src/imports.lst
  sifcmd_IMPORTS_end
  
  sifman_IMPORTS_start
-@@ -50,6 +55,12 @@
+@@ -50,6 +55,14 @@
  I_lwip_select
  I_lwip_ioctl
  I_ps2ip_getconfig
@@ -326,10 +340,12 @@ diff -ruN a/iop/tcpip/tcpips/src/imports.lst b/iop/tcpip/tcpips/src/imports.lst
 +I_ps2ip_bulk_recv
 +I_ps2ip_chksum
 +I_ps2ip_chksum_copy
++I_ps2ip_trace_ev
++I_ps2ip_trace_get
  I_ps2ip_setconfig
  #ifdef PS2IP_DNS
  I_lwip_gethostbyname
-@@ -57,3 +68,32 @@
+@@ -57,3 +70,32 @@
  I_dns_getserver
  #endif
  ps2ip_IMPORTS_end
@@ -418,7 +434,7 @@ diff -ruN a/iop/tcpip/tcpips/src/irx_imports.h b/iop/tcpip/tcpips/src/irx_import
 diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 --- a/iop/tcpip/tcpips/src/offload.c
 +++ b/iop/tcpip/tcpips/src/offload.c
-@@ -0,0 +1,3046 @@
+@@ -0,0 +1,3126 @@
 +/*
 + * ps2-smbd's SMB2 offload (not in ps2sdk). For a socket the EE has enabled, ps2ips reads the TCP stream
 + * itself and splits it into SMB2 PDUs (a 4-byte length, the 64-byte header, the command's fixed part).
@@ -532,6 +548,8 @@ diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 +	   a time by bdmfs' EXTEND, truncated to wsize when the file is let go; wgrown once it has been), its
 +	   fragments (wfrags, read again after each growth) */
 +	int wdirect, wgrown, wwrote, wnfrags;
++	u32 wr_error;	/* a WRITE answered before its data was written that then failed: the status, told with the
++			   file's next WRITE, FLUSH or CLOSE (OFFLOAD_OP_WR_ERROR) */
 +	struct frag wfrags[FRAGS_MAX];
 +	s64 wsize, walloc;
 +};
@@ -1283,6 +1301,9 @@ diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 +	u32 len, status;
 +	volatile int outstanding;	/* its buffers queued and not yet written */
 +	int queued_all;			/* all its data is queued */
++	int answered;			/* (write-back) answered once its data was all queued: the slot is kept till
++					   it is written, its error then the file's (wr_error) */
++	struct off_file *file;
 +};
 +
 +static struct wr_resp WrResp[WR_RESP_MAX];
@@ -1381,6 +1402,10 @@ diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 +
 +/* nsec sectors of f from offset off (a sector boundary) to the drive from buf (dir 1), or into buf (dir 0):
 +   0, or -1 */
++/* the writer's events in ps2ip-nm's trace (PS2_PROF builds) */
++enum { TW_TAKE = 16, TW_CMD, TW_CMD_RUN, TW_CMD_MOVED, TW_CMD_DONE, TW_EE_WAIT, TW_EE_BACK, TW_GROW, TW_GROWN, TW_DONE,
++       TW_IDLE, TW_WAKE, TW_NOBUF };
++
 +/* the data of a write in pieces (ring buffers): seg[i] bytes at buf[i], whole sectors but the last's */
 +struct wd_sg {
 +	int n;
@@ -1404,8 +1429,10 @@ diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 +		if (frags_lba(f->wfrags, f->wnfrags, off, &lba, &left) < 0)
 +			return -1;
 +		GetSystemTime(&c0);
++		ps2ip_trace_ev(TW_CMD, MIN(nsec, MIN(left, 256)));
 +		if ((r = AtaNbStart(f->dev, lba, MIN(nsec, MIN(left, 256)), 1)) <= 0)
 +			return -1;
++		ps2ip_trace_ev(TW_CMD_RUN, (u32)r);
 +		GetSystemTime(&c1);
 +		while (moved < (u32)r) {
 +			u32 inpiece = (sg->len[i] + 511) / 512 - at, max = MIN(31, MIN(inpiece, (u32)r - moved));
@@ -1423,8 +1450,10 @@ diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 +				WrStats.empty_steps++;
 +		}
 +		GetSystemTime(&c2);
++		ps2ip_trace_ev(TW_CMD_MOVED, 0);
 +		while ((k = AtaNbFinish()) == 0)
 +			;
++		ps2ip_trace_ev(TW_CMD_DONE, 0);
 +		GetSystemTime(&c3);
 +		WrStats.cmds++;
 +		WrStats.start_us += bench_us(&c0, &c1);
@@ -1470,8 +1499,10 @@ diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 +				WrStats.empty_steps++;
 +		}
 +		GetSystemTime(&c2);
++		ps2ip_trace_ev(TW_CMD_MOVED, 0);
 +		while ((k = AtaNbFinish()) == 0)
 +			;
++		ps2ip_trace_ev(TW_CMD_DONE, 0);
 +		GetSystemTime(&c3);
 +		WrStats.cmds++;
 +		WrStats.start_us += bench_us(&c0, &c1);
@@ -1496,6 +1527,7 @@ diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 +	iop_sys_clock_t c0, c1;
 +
 +	GetSystemTime(&c0);
++	ps2ip_trace_ev(TW_GROW, 0);
 +	if ((s64)want > f->walloc) {
 +		f->wgrown = 1;
 +		if (iomanX_ioctl2(f->fd, BDMFS_IOCTL_EXTEND, &want, sizeof(want), NULL, 0) < 0)
@@ -1503,6 +1535,7 @@ diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 +		f->walloc = (s64)want;
 +	}
 +	n = iomanX_ioctl2(f->fd, IOCTL_GET_FRAGLIST, NULL, 0, f->wfrags, sizeof(struct frag) * FRAGS_MAX);
++	ps2ip_trace_ev(TW_GROWN, 0);
 +	GetSystemTime(&c1);
 +	WrStats.grow_us += bench_us(&c0, &c1);
 +	WrStats.grows++;
@@ -1720,8 +1753,10 @@ diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 +		iop_sys_clock_t c0, c1;
 +
 +		GetSystemTime(&c0);
++		ps2ip_trace_ev(TW_EE_WAIT, (u32)k);
 +		if (WrJob[k].ee_seq == 0 || ee_shift_wait(WrJob[k].buf, WrJob[k].ee_seq) < 0)
 +			shift_down(data, data + WrJob[k].shift, WrJob[k].len);
++		ps2ip_trace_ev(TW_EE_BACK, (u32)k);
 +		WrJob[k].shift = 0;	/* (done) */
 +		GetSystemTime(&c1);
 +		WrStats.shift_us += bench_us(&c0, &c1);
@@ -1736,7 +1771,9 @@ diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 +	(void)arg;
 +	for (;;) {
 +		GetSystemTime(&t0);
++		ps2ip_trace_ev(TW_IDLE, 0);
 +		WaitSema(WrSema);
++		ps2ip_trace_ev(TW_WAKE, WrTail - WrHead);
 +		GetSystemTime(&t1);
 +		WrStats.idle_us += bench_us(&t0, &t1);
 +		while (WrHead != WrTail) {
@@ -1762,6 +1799,7 @@ diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 +					m++;
 +				}
 +				sg.n = m;
++				ps2ip_trace_ev(TW_TAKE, (u32)m << 16 | (WrTail - WrHead));
 +				ok = wd_write_sg(f, WrJob[k0].off, &sg) == 0;
 +			} else if (f->wdirect) {
 +				ok = wd_write(f, WrJob[k0].off, sg.buf[0], WrJob[k0].len) == 0;
@@ -1787,13 +1825,22 @@ diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 +				WrStats.jobs++;
 +				WrStats.kb += WrJob[k].len >> 10;
 +				CpuSuspendIntr(&intr);
-+				if (n != (int)WrJob[k].len && r->status == 0)
-+					r->status = (n >= 0 || n == -28 /* ENOSPC */) ? STATUS_DISK_FULL : STATUS_UNEXPECTED_IO;
++				if (n != (int)WrJob[k].len) {
++					u32 st = (n >= 0 || n == -28 /* ENOSPC */) ? STATUS_DISK_FULL : STATUS_UNEXPECTED_IO;
++
++					if (r->answered) {
++						if (f->wr_error == 0)
++							f->wr_error = st;	/* (told later) */
++					} else if (r->status == 0) {
++						r->status = st;
++					}
++				}
 +				r->outstanding--;
 +				Ring[WrJob[k].buf].state = RING_FREE;
 +				WrHead++;
 +				CpuResumeIntr(intr);
 +			}
++			ps2ip_trace_ev(TW_DONE, (u32)m);
 +			GetSystemTime(&t1);
 +			WrStats.write_us += bench_us(&t0, &t1);
 +		}
@@ -1840,6 +1887,7 @@ diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 +			return i;
 +		if (waits >= max_waits)
 +			return -1;
++		ps2ip_trace_ev(TW_NOBUF, (u32)waits);
 +		DelayThread(WR_WAIT_US);
 +	}
 +}
@@ -2588,6 +2636,22 @@ diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 +			return 0;
 +		}
 +	}
++	if (f->fd >= 0 && f->writable) {
++		/* WRITEs are answered before they are written (write-back): this file's written first; FatFs' window
++		   dropped when written past FatFs (it may hold an old sector); its size as written, not FatFs' (the
++		   clusters allocated ahead count in that) */
++		wr_wait(s);
++		if (f->wwrote || f->wgrown)
++			iomanX_ioctl2(f->fd, BDMFS_IOCTL_SYNC, NULL, 0, NULL, 0);
++		if (f->wdirect || f->wgrown) {
++			if (offset >= f->wsize) {
++				send_error(s, req, STATUS_END_OF_FILE);
++				return 0;
++			}
++			if ((s64)length > f->wsize - offset)
++				length = (u32)(f->wsize - offset);
++		}
++	}
 +	/* the first piece goes out with the header; its length decides the reply's */
 +	first = MIN(length, CHUNK);
 +	if (f->fd >= 0) {
@@ -2867,8 +2931,20 @@ diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 +	for (i = 0; i < WR_RESP_MAX; i++) {
 +		struct wr_resp *r = &WrResp[i];
 +
-+		if (!r->used || r->sock != s || !r->queued_all || r->outstanding > 0)
++		if (!r->used || r->sock != s || !r->queued_all)
 +			continue;
++		if (r->answered) {
++			if (r->outstanding == 0)
++				r->used = 0;	/* written: the slot free again */
++			continue;
++		}
++		/* write-back: answered once its data is all here (queued for the writer), not once written: the reply
++		   went out only after the drive had it and when the EE next came to the IOP (some 11 ms a WRITE, and a
++		   client with one WRITE out waited for each). A failure later is the file's, told with its next WRITE,
++		   FLUSH or CLOSE; those wait for every write. */
++		if (r->status == 0 && r->file != NULL && r->file->wr_error != 0)
++			r->status = r->file->wr_error;
++		r->answered = 1;
 +		if (r->status != 0) {
 +			send_error(s, r->req, r->status);
 +			st->errors++;
@@ -2884,7 +2960,8 @@ diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 +			st->writes++;
 +			st->write_kb += r->len >> 10;
 +		}
-+		r->used = 0;
++		if (r->outstanding == 0)
++			r->used = 0;
 +	}
 +}
 +
@@ -2910,6 +2987,7 @@ diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 +		RingForget();	/* the buffers for the WRITE's data; what was read ahead may change */
 +	memset(&WrResp[i], 0, sizeof(WrResp[i]));
 +	WrResp[i].used = 1;
++	WrResp[i].file = f;
 +	WrResp[i].sock = s;
 +	memcpy(WrResp[i].req, req, SMB2_HDR);
 +	WrResp[i].len = len;
@@ -3269,6 +3347,7 @@ diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 +		f->writable = (a->flags & OFFLOAD_FILE_WRITABLE) && (a->fd < 0 || WriterStart() == 0);
 +		/* written past FatFs: on an ATA drive, with atad's non-blocking commands there */
 +		f->wdirect = f->wgrown = f->wwrote = f->wnfrags = 0;
++		f->wr_error = 0;
 +		f->wsize = f->walloc = 0;
 +		if (f->writable && a->fd >= 0 && ata_nb_find() == 0 && file_dev(a->fd, &f->dev) == 0 &&
 +		    (f->walloc = file_seek(a->fd, 0, 2 /* SEEK_END */)) >= 0) {
@@ -3364,6 +3443,23 @@ diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 +		result = 0;
 +		break;
 +	}
++	case OFFLOAD_OP_TRACE: {
++		u32 idx;
++
++		memcpy(&idx, pkt->arg, sizeof(idx));
++		result = (int)ps2ip_trace_get(idx, (u32 *)pkt->arg, 38);
++		break;
++	}
++	case OFFLOAD_OP_WR_ERROR:
++		/* the status of a failed write answered before (write-back), cleared; its writes waited for first */
++		f = file_of(pkt->socket, pkt->arg);
++		result = 0;
++		if (f && f->writable) {
++			wr_wait(pkt->socket);
++			result = (int)f->wr_error;
++			f->wr_error = 0;
++		}
++		break;
 +	case OFFLOAD_OP_FILESIZE:
 +		f = file_of(pkt->socket, pkt->arg);
 +		if (f && f->writable && f->fd >= 0 && (f->wdirect || f->wgrown)) {

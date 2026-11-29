@@ -59,6 +59,9 @@ void ps2_offload_unregister(int sock, const uint8_t file_id[16]); /* before the 
    -2 failed */
 int ps2_offload_size(int sock, const uint8_t file_id[16], uint64_t *size);
 int ps2_offload_setsize(int sock, const uint8_t file_id[16], uint64_t size);
+/* a writable file's WRITEs written by the IOP: the NT status of one that failed after it was answered (the IOP
+   answers WRITEs once it has their data), cleared; 0 none */
+uint32_t ps2_offload_write_error(int sock, const uint8_t file_id[16]);
 /* the drive test in the folder of path, on the IOP (a file named smbd-bench* opened for writing); its results
    as text, len bytes from offset, padded with spaces */
 void ps2_bench_start(const char *path);

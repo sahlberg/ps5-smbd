@@ -32,6 +32,8 @@ The bulk receive takes a frame whole into the ring buffer, its headers into the 
 headers read by PIO first (some 23 us a frame) and the header and the data read apart (SMAP could write over the
 frame in between). The sink tells how much of its buffer lies before where the data goes (struct bulk_sink's
 headroom()).
+ps2ip_trace_ev(), ps2ip_trace_get() (exports 64, 65): an event trace with the time (BULK_PROF builds; ps2ips'
+writer's events too), to see what waits on what.
 
 diff -ruN a/iop/tcpip/tcpip/Makefile b/iop/tcpip/tcpip/Makefile
 --- a/iop/tcpip/tcpip/Makefile
@@ -49,7 +51,7 @@ diff -ruN a/iop/tcpip/tcpip/Makefile b/iop/tcpip/tcpip/Makefile
 diff -ruN a/iop/tcpip/tcpip-netman/src/exports.tab b/iop/tcpip/tcpip-netman/src/exports.tab
 --- a/iop/tcpip/tcpip-netman/src/exports.tab
 +++ b/iop/tcpip/tcpip-netman/src/exports.tab
-@@ -67,6 +67,12 @@
+@@ -67,6 +67,14 @@
  	DECLARE_EXPORT(netif_set_link_down)	//55
  	DECLARE_EXPORT(tcpip_callback)
  	DECLARE_EXPORT(pbuf_coalesce)
@@ -59,6 +61,8 @@ diff -ruN a/iop/tcpip/tcpip-netman/src/exports.tab b/iop/tcpip/tcpip-netman/src/
 +	DECLARE_EXPORT(ps2ip_bulk_recv)
 +	DECLARE_EXPORT(ps2ip_chksum)		/* lwIP's checksums (ps2-smbd's), for ps2ips' drive test to time */
 +	DECLARE_EXPORT(ps2ip_chksum_copy)
++	DECLARE_EXPORT(ps2ip_trace_ev)		/* 64: ps2-smbd's event trace (BULK_PROF), ps2ips' writer's too */
++	DECLARE_EXPORT(ps2ip_trace_get)
  END_EXPORT_TABLE
  
  void _retonly(void) {}
@@ -118,7 +122,7 @@ diff -ruN a/iop/tcpip/tcpip-netman/src/ps2ip.c b/iop/tcpip/tcpip-netman/src/ps2i
  #include "lwip/prot/dhcp.h"
  #include "lwip/netif.h"
  #include "lwip/dhcp.h"
-@@ -262,8 +265,1339 @@
+@@ -262,8 +265,1422 @@
  	pbuf_free(packet);
  }
  
@@ -862,6 +866,10 @@ diff -ruN a/iop/tcpip/tcpip-netman/src/ps2ip.c b/iop/tcpip/tcpip-netman/src/ps2i
 +};
 +
 +#define RECV_IDLE_US		100	/* no frame waiting: sleep (lower threads, the writer, run meanwhile) */
++/* the event trace (BULK_PROF): its codes, the bulk receive's (ps2ips' writer's from 16) */
++enum { TR_FRAME = 1, TR_IDLE, TR_WAKE, TR_ACK, TR_NOROOM, TR_BEGIN, TR_END };
++void ps2ip_trace_ev(u32 ev, u32 arg);
++static inline void TraceStart(void);
 +#define RECV_ACK_EVERY		16	/* after the 32nd segment, an ACK every this many */
 +
 +static struct
@@ -967,6 +975,7 @@ diff -ruN a/iop/tcpip/tcpip-netman/src/ps2ip.c b/iop/tcpip/tcpip-netman/src/ps2i
 +	*(u16 *)(void *)(tcp + 16) = (u16)~BulkFold(RecvAckSum + a + b + c);
 +	u32 ta = BulkClock();
 +
++	ps2ip_trace_ev(TR_ACK, wnd / 1460);
 +	for (tries = 0; tries < 500 && (r = SmapTxDirect(frames, lens, 1)) == 0; tries++)
 +		DelayThread(20);
 +	BulkProf(r_ack, ta);
@@ -1099,6 +1108,7 @@ diff -ruN a/iop/tcpip/tcpip-netman/src/ps2ip.c b/iop/tcpip/tcpip-netman/src/ps2i
 +		SmapTxDirect(NULL, NULL, 0);
 +		return 0;
 +	}
++	ps2ip_trace_ev(TR_BEGIN, len >> 10);
 +	high = nxt;	/* the furthest the client has sent: past nxt, it lost a frame and sends again from nxt */
 +	/* the window opened at once */
 +	RecvPcb = pcb;
@@ -1149,7 +1159,9 @@ diff -ruN a/iop/tcpip/tcpip-netman/src/ps2ip.c b/iop/tcpip/tcpip-netman/src/ps2i
 +				}
 +			}
 +			tq = BulkClock();
++			ps2ip_trace_ev(TR_IDLE, 0);
 +			DelayThread(RECV_IDLE_US);
++			ps2ip_trace_ev(TR_WAKE, 0);
 +			BulkProf(r_idle, tq);
 +			continue;
 +		}
@@ -1254,7 +1266,9 @@ diff -ruN a/iop/tcpip/tcpip-netman/src/ps2ip.c b/iop/tcpip/tcpip-netman/src/ps2i
 +				}
 +			}
 +			RecvStats.waits++;
++			ps2ip_trace_ev(TR_NOROOM, sink->space(sink->ctx) >> 4);
 +			DelayThread(RECV_IDLE_US);
++			ps2ip_trace_ev(TR_WAKE, 1);
 +			continue;
 +		}
 +		k = 0;
@@ -1320,6 +1334,8 @@ diff -ruN a/iop/tcpip/tcpip-netman/src/ps2ip.c b/iop/tcpip/tcpip-netman/src/ps2i
 +		}
 +		segs++;
 +		RecvStats.segs++;
++		TraceStart();
++		ps2ip_trace_ev(TR_FRAME, k);
 +		/* recovering from a lost frame: each segment sent again acknowledged at once, or the client waits for
 +		   its retransmission timer (doubling) before sending the next */
 +		if (TCP_SEQ_LT(nxt, high))
@@ -1337,6 +1353,7 @@ diff -ruN a/iop/tcpip/tcpip-netman/src/ps2ip.c b/iop/tcpip/tcpip-netman/src/ps2i
 +	}
 +	if (TCP_SEQ_GEQ(nxt, end))
 +		result = 0;
++	ps2ip_trace_ev(TR_END, (u32)(result & 0xff));
 +	if (result < 0) {
 +		RecvFail[0] = 0xFA120000 | why;
 +		RecvFail[1] = len;
@@ -1392,6 +1409,76 @@ diff -ruN a/iop/tcpip/tcpip-netman/src/ps2ip.c b/iop/tcpip/tcpip-netman/src/ps2i
 +/* exported: the counters, 12 u32 (out): pure ACKs, of them taken here, bytes acknowledged, segments sent, times
 +   the FIFO was full, waits for the window, microseconds sending, sent again (duplicate ACKs), timeouts, no link;
 +   or with out[0] 0xFA11 the record of the last bulk send that failed (BulkRecordFail()), then cleared */
++/* ---- a trace of events with the time (BULK_PROF builds: make ps2 PS2_PROF=1): the bulk receive's and ps2ips'
++   writer's, to see what waits on what while uploading. Armed (ps2ip_trace_get(TRACE_ARM)), it records from some
++   30000 segments into the bulk receives on, until full. An event: the 36.864 MHz clock, then code << 24 | arg. ---- */
++#define TRACE_N		4096
++#define TRACE_ARM	0xffffffffu
++#if BULK_PROF
++static u32 TraceBuf[TRACE_N][2];
++static volatile u32 TraceLen;
++static volatile int TraceOn, TraceArmed;
++static u32 TraceFrom;
++#endif
++
++void ps2ip_trace_ev(u32 ev, u32 arg)
++{
++#if BULK_PROF
++	int intr;
++
++	if (!TraceOn)
++		return;
++	CpuSuspendIntr(&intr);
++	if (TraceLen < TRACE_N) {
++		TraceBuf[TraceLen][0] = BulkClock();
++		TraceBuf[TraceLen][1] = ev << 24 | (arg & 0xffffff);
++		TraceLen++;
++	} else {
++		TraceOn = 0;
++	}
++	CpuResumeIntr(intr);
++#else
++	(void)ev;
++	(void)arg;
++#endif
++}
++
++/* n events from idx to out (two u32 each): how many; idx TRACE_ARM: the trace emptied and armed (0) */
++u32 ps2ip_trace_get(u32 idx, u32 *out, u32 n)
++{
++#if BULK_PROF
++	u32 i;
++
++	if (idx == TRACE_ARM) {
++		TraceOn = 0;
++		TraceLen = 0;
++		TraceArmed = 1;
++		TraceFrom = RecvStats.segs + 30000;
++		return 0;
++	}
++	for (i = 0; i < n && idx + i < TraceLen; i++) {
++		out[2 * i] = TraceBuf[idx + i][0];
++		out[2 * i + 1] = TraceBuf[idx + i][1];
++	}
++	return i;
++#else
++	(void)idx;
++	(void)out;
++	(void)n;
++	return 0;
++#endif
++}
++
++static inline void TraceStart(void)
++{
++#if BULK_PROF
++	if (TraceArmed && RecvStats.segs >= TraceFrom) {
++		TraceArmed = 0;
++		TraceOn = 1;
++	}
++#endif
++}
++
 +void ps2ip_bulk_stats(u32 *out)
 +{
 +	if (out[0] == 0xFA11) {

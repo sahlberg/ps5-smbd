@@ -58,7 +58,9 @@ Build options besides the address:
   the IOP then sends their data without summing it. Writing to the file drops its table, and closing it makes
   a new one; renaming or deleting the file renames or deletes its table. Uploads to the hard drive: about 5.5 MB/s
   (wired client, 1 MiB WRITEs), the file's clusters allocated ahead and its sectors written past FatFs, the data
-  moved into line for the drive's DMA by the EE (a TCP payload lies at 2 mod 4 in its frame); the
+  moved into line for the drive's DMA by the EE (a TCP payload lies at 2 mod 4 in its frame). WRITEs are answered
+  once the IOP has their data (write-back): a write that fails afterwards is told with the file's next WRITE, FLUSH
+  or CLOSE, which wait for the file's data to be written, as READs of it do; the
   FAT/exFAT driver (bdmfs_fatfs) is built from ps2sdk's source with ioctls for that
   (`patches/ps2sdk-bdmfs-sizeops.patch`), which also give SET_INFO's end of file (truncating or extending a file).
 - `PS2_EXEC=1` (testing): a new build can be started from the network. Upload it to a share as

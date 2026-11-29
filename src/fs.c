@@ -757,6 +757,7 @@ static int close_file(struct smb2_server *srvr, struct smb2_context *smb2, struc
 	struct conn *c = conn_of(smb2);
 	struct handle *h = c ? find_handle(c, req->file_id) : NULL;
 	struct stat st;
+	uint32_t close_status = 0; /* the reply's, when not success */
 
 	(void)srvr;
 	if (!h)
@@ -770,10 +771,17 @@ static int close_file(struct smb2_server *srvr, struct smb2_context *smb2, struc
 	}
 	memset(rep, 0, sizeof(*rep));
 #ifdef SMBD_PS2_OFFLOAD
-	/* the IOP lets go of the file first: what it wrote past FatFs is then in FatFs' size and time */
+	/* the IOP lets go of the file first: what it wrote past FatFs is then in FatFs' size and time. A WRITE it
+	   answered before its data was written that then failed: told with the CLOSE (the file is closed anyway) */
 	if (h->offload_sock >= 0) {
+		uint32_t werr = h->sums_dirty ? ps2_offload_write_error(h->offload_sock, h->offload_fid) : 0;
+
 		ps2_offload_unregister(h->offload_sock, h->offload_fid);
 		h->offload_sock = -1;
+		if (werr != 0) {
+			smbd_log("close %s: a write failed after it was answered (status %08lx)", h->path, (unsigned long)werr);
+			close_status = werr;
+		}
 	}
 #endif
 	if ((req->flags & SMB2_CLOSE_FLAG_POSTQUERY_ATTRIB) && stat(h->path, &st) == 0) {
@@ -810,11 +818,11 @@ static int close_file(struct smb2_server *srvr, struct smb2_context *smb2, struc
 		snprintf(written, sizeof(written), "%s", h->path);
 		handle_free(h);
 		ps2_sums_want(written);
-		return 0;
+		return close_status ? reply(smb2, SMB2_CLOSE, close_status) : 0;
 	}
 #endif
 	handle_free(h);
-	return 0;
+	return close_status ? reply(smb2, SMB2_CLOSE, close_status) : 0;
 }
 
 static int flush_file(struct smb2_server *srvr, struct smb2_context *smb2, struct smb2_flush_request *req)
@@ -827,6 +835,15 @@ static int flush_file(struct smb2_server *srvr, struct smb2_context *smb2, struc
 	(void)srvr;
 	if (!h)
 		return reply(smb2, SMB2_FLUSH, SMB2_STATUS_FILE_CLOSED);
+#ifdef SMBD_PS2_OFFLOAD
+	/* the IOP answers WRITEs once it has their data: one that then failed to be written is told here */
+	if (h->offload_sock >= 0 && h->sums_dirty) {
+		uint32_t st = ps2_offload_write_error(h->offload_sock, h->offload_fid);
+
+		if (st != 0)
+			return reply(smb2, SMB2_FLUSH, st);
+	}
+#endif
 	if (h->fd >= 0)
 		fsync(h->fd);
 	return 0;

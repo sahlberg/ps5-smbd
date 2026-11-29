@@ -1362,6 +1362,11 @@ void ps2_offload_connection(int fd)
 		return;
 	}
 	ee_shift_start(s);
+	{
+		uint32_t arm[2] = { 0xffffffffu, 0 }; /* ps2ip-nm's event trace armed (PS2_PROF builds) */
+
+		ps2ip_offload(12 /* OFFLOAD_OP_TRACE */, s, arm, sizeof(arm));
+	}
 	/* a bulk send that failed since the last connection (ps2ip-nm keeps its record) */
 	if (ps2ip_offload(OFFLOAD_OP_BULK, s, f, sizeof(f)) == 0 && f[0] != 0)
 		smbd_log("offload: a bulk send failed (%lu): start %08lx acknowledged %08lx next %08lx sent %08lx end "
@@ -1904,6 +1909,18 @@ int ps2_offload_size(int sock, const uint8_t file_id[16], uint64_t *size)
 	return 0;
 }
 
+uint32_t ps2_offload_write_error(int sock, const uint8_t file_id[16])
+{
+	uint8_t arg[16];
+	int s = ps2sdk_get_iop_fd(sock), r;
+
+	memcpy(arg, file_id, 16);
+	if (s < 0)
+		return 0;
+	r = ps2ip_offload(13 /* OFFLOAD_OP_WR_ERROR */, s, arg, sizeof(arg));
+	return r > 0 ? (uint32_t)r : r < -1 ? (uint32_t)r : 0;
+}
+
 int ps2_offload_setsize(int sock, const uint8_t file_id[16], uint64_t size)
 {
 	uint8_t arg[24];
@@ -1915,6 +1932,33 @@ int ps2_offload_setsize(int sock, const uint8_t file_id[16], uint64_t size)
 		return -1;
 	r = ps2ip_offload(10 /* OFFLOAD_OP_SETSIZE */, s, arg, sizeof(arg));
 	return r == 0 ? 0 : r == -2 ? -2 : -1;
+}
+
+/* ps2ip-nm's event trace (PS2_PROF builds), when it has recorded: to usb0:/smbd-trace.bin, its events as they are
+   (two u32 each: the IOP's 36.864 MHz clock, code << 24 | arg) */
+static void trace_dump(int s)
+{
+	static uint32_t ev[38 * 2];
+	uint32_t idx = 0;
+	FILE *f = NULL;
+	int n;
+
+	for (;;) {
+		ev[0] = idx;
+		if ((n = ps2ip_offload(12 /* OFFLOAD_OP_TRACE */, s, ev, sizeof(ev))) <= 0)
+			break;
+		if (f == NULL && (idx > 0 || n == 38) && (f = fopen("usb0:/smbd-trace.bin", "wb")) == NULL)
+			return;
+		if (f != NULL)
+			fwrite(ev, 8, (size_t)n, f);
+		idx += (uint32_t)n;
+		if (n < 38)
+			break;
+	}
+	if (f != NULL) {
+		fclose(f);
+		smbd_log("event trace: %lu events to usb0:/smbd-trace.bin", (unsigned long)idx);
+	}
 }
 
 void ps2_offload_unregister(int sock, const uint8_t file_id[16])
@@ -1930,6 +1974,8 @@ void ps2_offload_unregister(int sock, const uint8_t file_id[16])
 		return;
 	memcpy(arg, file_id, 16);
 	ps2ip_offload(OFFLOAD_OP_UNREGISTER, s, arg, sizeof(arg));
+	if (smbd_trace)
+		trace_dump(s);
 	if (smbd_trace && ps2ip_offload(OFFLOAD_OP_STATS, s, st, sizeof(st)) == 0 &&
 	    ps2ip_offload(OFFLOAD_OP_BULK, s, b, sizeof(b)) == 0)
 		smbd_log("offload on socket %d: %lu READs answered on the IOP (%lu KiB), %lu WRITEs taken (%lu KiB), %lu "
