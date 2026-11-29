@@ -37,12 +37,17 @@ down to it when the file is let go. More than FRAGS_MAX fragments: by FatFs as b
 A WRITE buffer's data, 1-3 bytes later than the drive's DMA wants it (a TCP payload lies at 2 mod 4 in its
 frame), is moved into line by the EE (OFFLOAD_OP_EE_SHIFT): sent to the EE's slot for that buffer as the extra
 data of a SIF command as soon as the buffer is full, back the same way before the writer gets to it. A write
-past the end zeroes the gap first (the clusters allocated ahead hold old data).
+past the end leaves the gap as the drive had it (not zeroed: out-of-order WRITEs wrote it twice).
 Queued WRITE buffers that go on from each other in a file are written with one ATA command (up to 4, 256
 sectors).
 WRITEs are answered once their data is all here, before it is written (write-back): a write that fails then is
 the file's error, told with its next WRITE, FLUSH or CLOSE (OFFLOAD_OP_WR_ERROR); READs of the file answered here
 wait for its writes. OFFLOAD_OP_TRACE reads out ps2ip-nm's event trace (PS2_PROF builds) for the EE.
+The writer as events (wx_pump()): queued buffers written to the drive a bounded step at a time (an ATA command
+issued, one DMA step, its end looked at) by the bulk receive between frames (its sink's pump()), the writer thread
+only between WRITEs and for the slow cases (a sector partly written, through FatFs). The file is grown before a
+WRITE's data comes (wx_grow_ahead(), when the WRITE is taken): its data waits in lwIP meanwhile, acknowledged; grown
+in the receive, the frames not acknowledged came again and overran SMAP's buffer.
 Applies after the other ps2sdk-ps2ips-* patches.
 
 diff -ruN a/common/include/ps2ip_rpc.h b/common/include/ps2ip_rpc.h
@@ -244,7 +249,7 @@ diff -ruN a/iop/tcpip/tcpips/Makefile b/iop/tcpip/tcpips/Makefile
 diff -ruN a/iop/tcpip/tcpips/src/bulk_min.h b/iop/tcpip/tcpips/src/bulk_min.h
 --- a/iop/tcpip/tcpips/src/bulk_min.h
 +++ b/iop/tcpip/tcpips/src/bulk_min.h
-@@ -0,0 +1,63 @@
+@@ -0,0 +1,65 @@
 +/* ps2-smbd's bulk path in our ps2ip-nm.irx (exports 58, 59 of its ps2ip table; not in ps2sdk) */
 +#ifndef BULK_MIN_H
 +#define BULK_MIN_H
@@ -287,6 +292,8 @@ diff -ruN a/iop/tcpip/tcpips/src/bulk_min.h b/iop/tcpip/tcpips/src/bulk_min.h
 +	u32 (*space)(void *ctx);
 +	void *ctx;
 +	u32 (*headroom)(void *ctx);	/* or NULL: bytes of the buffer before where room() points (lent, put back) */
++	int (*pump)(void *ctx);		/* or NULL: a bounded step of the sink's own work while no frame waits: 2 did
++					   something, 1 waits for the hardware, 0 nothing to do, <0 another thread first */
 +};
 +/* the next len bytes of socket s into sink, past lwIP: 0 all taken, -2 not started (through lwIP for now), -1 failed */
 +extern int ps2ip_bulk_recv(int s, u32 len, const struct bulk_sink *sink);
@@ -434,7 +441,7 @@ diff -ruN a/iop/tcpip/tcpips/src/irx_imports.h b/iop/tcpip/tcpips/src/irx_import
 diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 --- a/iop/tcpip/tcpips/src/offload.c
 +++ b/iop/tcpip/tcpips/src/offload.c
-@@ -0,0 +1,3126 @@
+@@ -0,0 +1,3364 @@
 +/*
 + * ps2-smbd's SMB2 offload (not in ps2sdk). For a socket the EE has enabled, ps2ips reads the TCP stream
 + * itself and splits it into SMB2 PDUs (a 4-byte length, the 64-byte header, the command's fixed part).
@@ -498,6 +505,7 @@ diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 +#define WRITE_MAX		(8 * 1024 * 1024)	/* larger WRITEs go to the EE */
 +#define WR_RESP_MAX		16			/* WRITEs taken here and not yet answered, all sockets */
 +#define WR_WAIT_US		200
++#define WR_POLL_US		100	/* the writer thread waiting for the drive or the EE (wx_pump()) */
 +#define WR_WAIT_MAX		25000			/* waits of WR_WAIT_US for the drive: 5 s, then give up */
 +#define WRITER_PRIO		0x34			/* below the RPC thread (0x30), whose bulk receive must keep up with
 +							   the network; it sleeps whenever no frame waits */
@@ -1398,13 +1406,18 @@ diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 +#define BDMFS_IOCTL_TRUNCATE	0x0102
 +#define BDMFS_IOCTL_SYNC	0x0103
 +static u8 WrBounce[512] __attribute__((aligned(64)));	/* a sector partly written: read, changed, written */
-+static u8 WrZeros[4096] __attribute__((aligned(64)));	/* a gap a write leaves past the end, zeroed */
 +
 +/* nsec sectors of f from offset off (a sector boundary) to the drive from buf (dir 1), or into buf (dir 0):
 +   0, or -1 */
 +/* the writer's events in ps2ip-nm's trace (PS2_PROF builds) */
++/* the sectors one DMA step of a write moves (it holds DEV9's one DMA channel till it ends). Shorter steps, for a
++   frame SMAP has to wait less, did not help: 200 MiB uploads in 36.4 s with 16, 37.1 s with 8 */
++#ifndef WR_STEP_SECTORS
++#define WR_STEP_SECTORS	31
++#endif
++
 +enum { TW_TAKE = 16, TW_CMD, TW_CMD_RUN, TW_CMD_MOVED, TW_CMD_DONE, TW_EE_WAIT, TW_EE_BACK, TW_GROW, TW_GROWN, TW_DONE,
-+       TW_IDLE, TW_WAKE, TW_NOBUF };
++       TW_IDLE, TW_WAKE, TW_NOBUF, TQ_REPLY, TQ_HDR, TQ_RET, TQ_EE, TQ_STARTED, TQ_BULK };
 +
 +/* the data of a write in pieces (ring buffers): seg[i] bytes at buf[i], whole sectors but the last's */
 +struct wd_sg {
@@ -1435,7 +1448,7 @@ diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 +		ps2ip_trace_ev(TW_CMD_RUN, (u32)r);
 +		GetSystemTime(&c1);
 +		while (moved < (u32)r) {
-+			u32 inpiece = (sg->len[i] + 511) / 512 - at, max = MIN(31, MIN(inpiece, (u32)r - moved));
++			u32 inpiece = (sg->len[i] + 511) / 512 - at, max = MIN(WR_STEP_SECTORS, MIN(inpiece, (u32)r - moved));
 +
 +			if ((k = AtaNbStep(sg->buf[i] + at * 512, max)) < 0)
 +				return -1;
@@ -1545,32 +1558,8 @@ diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 +	return 0;
 +}
 +
-+/* f's bytes from..to zeroed on the drive (a write past the end leaves a gap that reads as zeros: the clusters
-+   allocated ahead hold whatever was there): 0, or -1. The sector holding to is the write's own (read by it). */
-+static int wd_zero(struct off_file *f, s64 from, s64 to)
-+{
-+	u32 keep, n;
-+
-+	if (from & 511) {
-+		keep = (u32)from & 511;
-+		n = (u32)MIN((s64)(512 - keep), to - from);
-+		if (wd_io(f, from - keep, WrBounce, 1, 0) < 0)
-+			return -1;
-+		memset(WrBounce + keep, 0, n);
-+		if (wd_io(f, from - keep, WrBounce, 1, 1) < 0)
-+			return -1;
-+		from += n;
-+	}
-+	while (from + 512 <= to) {
-+		n = (u32)MIN((to - from) >> 9, (s64)(sizeof(WrZeros) / 512));
-+		if (wd_io(f, from, WrZeros, n, 1) < 0)
-+			return -1;
-+		from += (s64)n * 512;
-+	}
-+	if (from < to && wd_io(f, from, WrZeros, 1, 1) < 0)	/* (the rest of it the write's, or past the end) */
-+		return -1;
-+	return 0;
-+}
++/* a write past the end leaves its gap as the drive had it, not zeroed: a client writing out of order (a later
++   offset first) had those sectors written twice, and an upload (an .iso) never leaves one */
 +
 +/* len bytes at data to f's offset off, straight to its sectors: 0, or -1 (nothing changed that FatFs writing it
 +   again would not put right) */
@@ -1581,11 +1570,6 @@ diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 +
 +	if ((end > f->walloc || f->wnfrags == 0) && wd_grow(f, end > f->walloc ? end : f->walloc) < 0)
 +		return -1;
-+	if (off > f->wsize) {
-+		if (wd_zero(f, f->wsize, off) < 0)
-+			return -1;
-+		f->wsize = off;
-+	}
 +	if (head != 0) {
 +		/* a first sector only partly written: read, the data put in, written */
 +		n = MIN(len, 512 - head);
@@ -1630,11 +1614,6 @@ diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 +	end = off + total;
 +	if ((end > f->walloc || f->wnfrags == 0) && wd_grow(f, end > f->walloc ? end : f->walloc) < 0)
 +		return -1;
-+	if (off > f->wsize) {
-+		if (wd_zero(f, f->wsize, off) < 0)
-+			return -1;
-+		f->wsize = off;
-+	}
 +	whole = total & ~511u;
 +	tail = total & 511u;
 +	if (whole != 0 && wd_io_sg(f, off, sg, whole >> 9) < 0)
@@ -1764,6 +1743,316 @@ diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 +	return data;
 +}
 +
++/* jobs WrHead.. (m of them, sg their data, f's) done: written (ok), or written now by FatFs; their buffers free,
++   their WRITEs told (an error to an answered one becomes the file's) */
++static void wr_complete(int m, int ok, struct off_file *f, const struct wd_sg *sg)
++{
++	int j, intr;
++
++	for (j = 0; j < m; j++) {
++		int k = WrHead % RING_BUFS, n = -1;
++		struct wr_resp *r = &WrResp[WrJob[k].resp];
++
++		if (ok)
++			n = (int)WrJob[k].len;
++		else if (file_seek(WrJob[k].fd, WrJob[k].off, 0 /* SEEK_SET */) == WrJob[k].off)
++			n = iomanX_write(WrJob[k].fd, sg->buf[j], (int)WrJob[k].len);
++		if (n == (int)WrJob[k].len && WrJob[k].off + n > f->wsize)
++			f->wsize = WrJob[k].off + n;
++		WrStats.jobs++;
++		WrStats.kb += WrJob[k].len >> 10;
++		CpuSuspendIntr(&intr);
++		if (n != (int)WrJob[k].len) {
++			u32 st = (n >= 0 || n == -28 /* ENOSPC */) ? STATUS_DISK_FULL : STATUS_UNEXPECTED_IO;
++
++			if (r->answered) {
++				if (f->wr_error == 0)
++					f->wr_error = st;	/* (told later) */
++			} else if (r->status == 0) {
++				r->status = st;
++			}
++		}
++		r->outstanding--;
++		Ring[WrJob[k].buf].state = RING_FREE;
++		WrHead++;
++		CpuResumeIntr(intr);
++	}
++}
++
++/* the jobs at WrHead written the slow way, waiting for each thing (the drive, the EE's shift, FatFs): those that
++   grow the file, start or end inside a sector, or go through FatFs */
++static void wr_batch_blocking(void)
++{
++	int k0 = WrHead % RING_BUFS, m = 1, ok = 0;
++	struct off_file *f = WrJob[k0].file;
++	struct wd_sg sg;
++	iop_sys_clock_t t0, t1;
++
++	GetSystemTime(&t0);
++	sg.n = 1;
++	sg.buf[0] = wr_prepare(k0);
++	sg.len[0] = WrJob[k0].len;
++	/* past FatFs: the queued buffers that go on from this one in the file, with it in one command */
++	if (f->wdirect && (WrJob[k0].off & 511) == 0) {
++		while (m < WR_MERGE_MAX && WrTail - WrHead > (unsigned int)m) {
++			int kp = (WrHead + m - 1) % RING_BUFS, kn = (WrHead + m) % RING_BUFS;
++
++			if (WrJob[kn].file != f || WrJob[kp].off + WrJob[kp].len != WrJob[kn].off ||
++			    ((WrJob[kp].off + WrJob[kp].len) & 511) != 0)
++				break;
++			sg.buf[m] = wr_prepare(kn);
++			sg.len[m] = WrJob[kn].len;
++			m++;
++		}
++		sg.n = m;
++		ps2ip_trace_ev(TW_TAKE, (u32)m << 16 | (WrTail - WrHead));
++		ok = wd_write_sg(f, WrJob[k0].off, &sg) == 0;
++	} else if (f->wdirect) {
++		ok = wd_write(f, WrJob[k0].off, sg.buf[0], WrJob[k0].len) == 0;
++	}
++	if (ok) {
++		f->wwrote = 1;
++		WrStats.direct += (u32)m;
++	} else if (f->wdirect) {
++		/* by FatFs from now: its window may hold a sector written past it */
++		f->wdirect = 0;
++		iomanX_ioctl2(f->fd, BDMFS_IOCTL_SYNC, NULL, 0, NULL, 0);
++	}
++	wr_complete(m, ok, f, &sg);
++	ps2ip_trace_ev(TW_DONE, (u32)m);
++	GetSystemTime(&t1);
++	WrStats.write_us += bench_us(&t0, &t1);
++}
++
++/* ---- the writer as events: the queued jobs written to the drive a bounded step at a time (an ATA command
++   issued, one DMA step of up to WR_STEP_SECTORS, the command's end looked at), by whoever has the CPU: the bulk
++   receive between frames (sink_pump()), the writer thread otherwise. Two threads that took turns, through the
++   ring, a semaphore and sleeps (each some 300 us for 100 asked), left the receive asleep a fifth of the time and
++   the drive waiting behind it; and DEV9's one DMA channel went to whichever came first, not to the frames. A job
++   goes to the drive once its data is back from the EE (shifted into line). The slow ones (the file grown, a
++   sector partly written, through FatFs) the writer thread writes as before (wr_batch_blocking()). ---- */
++enum { WX_YIELD = -1, WX_IDLE = 0, WX_WAIT = 1, WX_PROGRESS = 2 };
++enum { WX_CMD, WX_MOVE, WX_FIN };
++
++static struct {
++	volatile int pumping;	/* a thread in wx_pump() (the writer, preempted there by the receive, may be) */
++	int active, phase, m, i, ee_waiting;
++	struct off_file *f;
++	struct wd_sg sg;
++	s64 off;		/* where the next command starts in the file */
++	u32 nsec, at;		/* sectors of the jobs left; of piece i done */
++	u32 cmd_n, moved;	/* the command's sectors, moved so far */
++	iop_sys_clock_t ee_t0;
++} Wx;
++
++/* job k written by the engine: past FatFs, whole sectors, within what is allocated */
++static int wx_fast(int k)
++{
++	struct off_file *f = WrJob[k].file;
++
++	return f->wdirect && f->wnfrags > 0 && WrJob[k].off + WrJob[k].len <= f->walloc &&
++	       ((WrJob[k].off | WrJob[k].len) & 511) == 0;
++}
++
++/* job k's data where the drive wants it (moved back by the EE, or here): 1, or 0 not yet back. The head job waits
++   a second at most for the EE (then the EE is not asked again: the data moved here from now) */
++static int wx_ready(int k, int head)
++{
++	u8 *data = Ring[WrJob[k].buf].data + WrJob[k].lead;
++
++	if (!WrJob[k].shift)
++		return 1;
++	if (WrJob[k].ee_seq != 0 && EeShift.ready && EeShift.done[WrJob[k].buf] != WrJob[k].ee_seq) {
++		iop_sys_clock_t t;
++
++		if (!head)
++			return 0;
++		if (!Wx.ee_waiting) {
++			GetSystemTime(&Wx.ee_t0);
++			Wx.ee_waiting = 1;
++			return 0;
++		}
++		GetSystemTime(&t);
++		if (bench_us(&Wx.ee_t0, &t) < 1000000)
++			return 0;
++		EeShift.ready = 0;
++		EeShift.timeouts++;
++	}
++	if (WrJob[k].ee_seq == 0 || EeShift.done[WrJob[k].buf] != WrJob[k].ee_seq)
++		shift_down(data, data + WrJob[k].shift, WrJob[k].len);
++	else
++		EeShift.count++;
++	WrJob[k].shift = 0;
++	if (head)
++		Wx.ee_waiting = 0;
++	return 1;
++}
++
++static int wx_run(int can_block)
++{
++	int k;
++
++	if (!Wx.active) {
++		u32 q = WrTail - WrHead;
++		int k0, m;
++
++		if (q == 0)
++			return WX_IDLE;
++		k0 = WrHead % RING_BUFS;
++		if (!wx_fast(k0)) {
++			/* the file grown (some 165 ms or more for 8 MiB, FatFs' allocation) never in the bulk receive: the
++			   frames in SMAP's buffer, not acknowledged meanwhile, came again past the client's retransmission
++			   timeout and wrote over those not yet read (wx_grow_ahead() grows it before the receive) */
++			struct off_file *hf = WrJob[k0].file;
++			int grows = hf->wdirect && (WrJob[k0].off + WrJob[k0].len > hf->walloc || hf->wnfrags == 0);
++
++			if (can_block < 2 && (can_block == 0 || grows)) {
++				SignalSema(WrSema);	/* (the writer thread's, as soon as the receive sleeps) */
++				return WX_YIELD;
++			}
++			wr_batch_blocking();
++			return WX_PROGRESS;
++		}
++		if (!wx_ready(k0, 1))
++			return WX_WAIT;
++		/* the queued jobs that go on from it in the file and are back from the EE: one command (up to 128 KiB;
++		   each ATA command takes some 0.26 ms to issue) */
++		Wx.f = WrJob[k0].file;
++		Wx.sg.buf[0] = Ring[WrJob[k0].buf].data + WrJob[k0].lead;
++		Wx.sg.len[0] = WrJob[k0].len;
++		Wx.nsec = WrJob[k0].len >> 9;
++		for (m = 1; m < WR_MERGE_MAX && q > (u32)m; m++) {
++			int kp = (WrHead + m - 1) % RING_BUFS, kn = (WrHead + m) % RING_BUFS;
++
++			if (WrJob[kn].file != Wx.f || WrJob[kp].off + WrJob[kp].len != WrJob[kn].off || !wx_fast(kn) ||
++			    !wx_ready(kn, 0))
++				break;
++			Wx.sg.buf[m] = Ring[WrJob[kn].buf].data + WrJob[kn].lead;
++			Wx.sg.len[m] = WrJob[kn].len;
++			Wx.nsec += WrJob[kn].len >> 9;
++		}
++		Wx.sg.n = Wx.m = m;
++		Wx.off = WrJob[k0].off;
++		Wx.i = 0;
++		Wx.at = 0;
++		Wx.phase = WX_CMD;
++		Wx.active = 1;
++		ps2ip_trace_ev(TW_TAKE, (u32)m << 16 | q);
++	}
++	if (Wx.phase == WX_CMD) {
++		u64 lba = 0;
++		u32 left = 0;
++		int r;
++
++		if (frags_lba(Wx.f->wfrags, Wx.f->wnfrags, Wx.off, &lba, &left) < 0)
++			goto fail;
++		ps2ip_trace_ev(TW_CMD, MIN(Wx.nsec, MIN(left, 256)));
++		if ((r = AtaNbStart(Wx.f->dev, lba, MIN(Wx.nsec, MIN(left, 256)), 1)) <= 0)
++			goto fail;
++		ps2ip_trace_ev(TW_CMD_RUN, (u32)r);
++		Wx.cmd_n = (u32)r;
++		Wx.moved = 0;
++		Wx.phase = WX_MOVE;
++		WrStats.cmds++;
++		return WX_PROGRESS;
++	}
++	if (Wx.phase == WX_MOVE) {
++		u32 inpiece = (Wx.sg.len[Wx.i] + 511) / 512 - Wx.at;
++		u32 max = MIN(WR_STEP_SECTORS, MIN(inpiece, Wx.cmd_n - Wx.moved));
++
++		if ((k = AtaNbStep(Wx.sg.buf[Wx.i] + Wx.at * 512, max)) < 0)
++			goto fail;
++		WrStats.steps++;
++		if (k == 0) {
++			WrStats.empty_steps++;
++			return WX_WAIT;
++		}
++		Wx.moved += (u32)k;
++		Wx.at += (u32)k;
++		if (Wx.at * 512 >= Wx.sg.len[Wx.i] && Wx.i + 1 < Wx.sg.n) {
++			Wx.i++;
++			Wx.at = 0;
++		}
++		if (Wx.moved == Wx.cmd_n) {
++			Wx.phase = WX_FIN;
++			ps2ip_trace_ev(TW_CMD_MOVED, 0);
++		}
++		return WX_PROGRESS;
++	}
++	/* WX_FIN: the drive's end of the command */
++	if ((k = AtaNbFinish()) == 0)
++		return WX_WAIT;
++	if (k != 1)
++		goto fail;
++	ps2ip_trace_ev(TW_CMD_DONE, 0);
++	Wx.off += (s64)Wx.cmd_n * 512;
++	Wx.nsec -= Wx.cmd_n;
++	if (Wx.nsec > 0) {
++		Wx.phase = WX_CMD;	/* (the next fragment, or past 256 sectors) */
++		return WX_PROGRESS;
++	}
++	Wx.active = 0;
++	Wx.f->wwrote = 1;
++	WrStats.direct += (u32)Wx.m;
++	wr_complete(Wx.m, 1, Wx.f, &Wx.sg);
++	ps2ip_trace_ev(TW_DONE, (u32)Wx.m);
++	return WX_PROGRESS;
++fail:
++	/* by FatFs from now (its window may hold a sector written past it), these jobs too */
++	Wx.active = 0;
++	Wx.f->wdirect = 0;
++	iomanX_ioctl2(Wx.f->fd, BDMFS_IOCTL_SYNC, NULL, 0, NULL, 0);
++	wr_complete(Wx.m, 0, Wx.f, &Wx.sg);
++	return WX_PROGRESS;
++}
++
++/* a step of the writing (can_block 2: the slow jobs too; 1: those that do not grow the file; 0: none; else WX_YIELD
++   for the writer thread to do them): WX_IDLE
++   nothing queued, WX_WAIT waiting for the drive or the EE, WX_PROGRESS did something, WX_YIELD another thread
++   has to run first */
++static int wx_pump(int can_block)
++{
++	int intr, r;
++
++	CpuSuspendIntr(&intr);
++	if (Wx.pumping) {
++		CpuResumeIntr(intr);
++		return WX_YIELD;
++	}
++	Wx.pumping = 1;
++	CpuResumeIntr(intr);
++	r = wx_run(can_block);
++	Wx.pumping = 0;
++	return r;
++}
++
++/* f allocated past end before a WRITE's data comes (its data waits in lwIP meanwhile, acknowledged): the drive's
++   command under way ended first (the allocation is FatFs', through the drive too). Failing, f is FatFs' to write */
++static void wx_grow_ahead(struct off_file *f, s64 end)
++{
++	int intr;
++
++	if (!f->wdirect || f->fd < 0 || (end <= f->walloc && f->wnfrags > 0))
++		return;
++	for (;;) {
++		CpuSuspendIntr(&intr);
++		if (!Wx.pumping) {
++			Wx.pumping = 1;
++			CpuResumeIntr(intr);
++			break;
++		}
++		CpuResumeIntr(intr);
++		DelayThread(WR_POLL_US);	/* (the writer thread in a step) */
++	}
++	while (Wx.active)
++		wx_run(0);
++	if (f->wdirect && wd_grow(f, end) < 0) {
++		f->wdirect = 0;
++		iomanX_ioctl2(f->fd, BDMFS_IOCTL_SYNC, NULL, 0, NULL, 0);
++	}
++	Wx.pumping = 0;
++}
++
 +static void WriterThread(void *arg)
 +{
 +	iop_sys_clock_t t0, t1;
@@ -1776,73 +2065,13 @@ diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 +		ps2ip_trace_ev(TW_WAKE, WrTail - WrHead);
 +		GetSystemTime(&t1);
 +		WrStats.idle_us += bench_us(&t0, &t1);
-+		while (WrHead != WrTail) {
-+			int k0 = WrHead % RING_BUFS, m = 1, j, ok = 0, intr;
-+			struct off_file *f = WrJob[k0].file;
-+			struct wd_sg sg;
++		for (;;) {
++			int r = wx_pump(2);
 +
-+			GetSystemTime(&t0);
-+			sg.n = 1;
-+			sg.buf[0] = wr_prepare(k0);
-+			sg.len[0] = WrJob[k0].len;
-+			/* past FatFs: the queued buffers that go on from this one in the file, with it in one command (up
-+			   to 128 KiB; each ATA command took some 0.9 ms to start and end) */
-+			if (f->wdirect && (WrJob[k0].off & 511) == 0) {
-+				while (m < WR_MERGE_MAX && WrTail - WrHead > (unsigned int)m) {
-+					int kp = (WrHead + m - 1) % RING_BUFS, kn = (WrHead + m) % RING_BUFS;
-+
-+					if (WrJob[kn].file != f || WrJob[kp].off + WrJob[kp].len != WrJob[kn].off ||
-+					    ((WrJob[kp].off + WrJob[kp].len) & 511) != 0)
-+						break;
-+					sg.buf[m] = wr_prepare(kn);
-+					sg.len[m] = WrJob[kn].len;
-+					m++;
-+				}
-+				sg.n = m;
-+				ps2ip_trace_ev(TW_TAKE, (u32)m << 16 | (WrTail - WrHead));
-+				ok = wd_write_sg(f, WrJob[k0].off, &sg) == 0;
-+			} else if (f->wdirect) {
-+				ok = wd_write(f, WrJob[k0].off, sg.buf[0], WrJob[k0].len) == 0;
-+			}
-+			if (ok) {
-+				f->wwrote = 1;
-+				WrStats.direct += (u32)m;
-+			} else if (f->wdirect) {
-+				/* by FatFs from now: its window may hold a sector written past it */
-+				f->wdirect = 0;
-+				iomanX_ioctl2(f->fd, BDMFS_IOCTL_SYNC, NULL, 0, NULL, 0);
-+			}
-+			for (j = 0; j < m; j++) {
-+				int k = (WrHead) % RING_BUFS, n = -1;
-+				struct wr_resp *r = &WrResp[WrJob[k].resp];
-+
-+				if (ok)
-+					n = (int)WrJob[k].len;
-+				else if (file_seek(WrJob[k].fd, WrJob[k].off, 0 /* SEEK_SET */) == WrJob[k].off)
-+					n = iomanX_write(WrJob[k].fd, sg.buf[j], (int)WrJob[k].len);
-+				if (n == (int)WrJob[k].len && WrJob[k].off + n > f->wsize)
-+					f->wsize = WrJob[k].off + n;
-+				WrStats.jobs++;
-+				WrStats.kb += WrJob[k].len >> 10;
-+				CpuSuspendIntr(&intr);
-+				if (n != (int)WrJob[k].len) {
-+					u32 st = (n >= 0 || n == -28 /* ENOSPC */) ? STATUS_DISK_FULL : STATUS_UNEXPECTED_IO;
-+
-+					if (r->answered) {
-+						if (f->wr_error == 0)
-+							f->wr_error = st;	/* (told later) */
-+					} else if (r->status == 0) {
-+						r->status = st;
-+					}
-+				}
-+				r->outstanding--;
-+				Ring[WrJob[k].buf].state = RING_FREE;
-+				WrHead++;
-+				CpuResumeIntr(intr);
-+			}
-+			ps2ip_trace_ev(TW_DONE, (u32)m);
-+			GetSystemTime(&t1);
-+			WrStats.write_us += bench_us(&t0, &t1);
++			if (r == WX_IDLE)
++				break;
++			if (r != WX_PROGRESS)
++				DelayThread(WR_POLL_US);
 +		}
 +	}
 +}
@@ -2888,6 +3117,13 @@ diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 +	wr_took((struct off_sock *)ctx, n);
 +}
 +
++/* the writing's step between frames (the slow jobs too: the receive is the only one working meanwhile) */
++static int sink_pump(void *ctx)
++{
++	(void)ctx;
++	return wx_pump(1);
++}
++
 +static u32 sink_space(void *ctx)
 +{
 +	struct off_sock *st = (struct off_sock *)ctx;
@@ -2951,6 +3187,7 @@ diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 +		} else {
 +			u8 *b = out_buf + NB_HDR + SMB2_HDR;
 +
++			ps2ip_trace_ev(TQ_REPLY, r->outstanding);
 +			make_header(r->req, 0, WRITE_REQ - 32);	/* 17: its StructureSize */
 +			memset(b, 0, 17);
 +			put16(b, 17);
@@ -2996,6 +3233,7 @@ diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 +	st->wr_left = len;
 +	st->wr_off = (s64)((u64)le32(wr + 12) << 32 | le32(wr + 8));
 +	st->wr_buf = 0;
++	wx_grow_ahead(f, st->wr_off + len);
 +	st->skip_left = st->pdu_total - (NB_HDR + WRITE_DATA + len);	/* padding after the data */
 +	while (have > 0) {
 +		u32 room;
@@ -3038,6 +3276,8 @@ diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 +			sink.space = sink_space;
 +			sink.ctx = st;
 +			sink.headroom = sink_headroom;
++			sink.pump = st->wr_file->fd >= 0 ? sink_pump : NULL;
++			ps2ip_trace_ev(TQ_BULK, st->wr_left >> 10);
 +			r = ps2ip_bulk_recv(s, st->wr_left, &sink);
 +			if (r == 0) {
 +				taken++;	/* (bytes came, not through lwIP) */
@@ -3135,6 +3375,7 @@ diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 +				if (more)
 +					continue;
 +			}
++			ps2ip_trace_ev(TQ_RET, (u32)taken);
 +			return taken;
 +		}
 +		st->hdr_have += n;
@@ -3145,10 +3386,12 @@ diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 +		}
 +		if (!st->hdr_need || st->hdr_have < st->hdr_need)
 +			continue;
++		ps2ip_trace_ev(TQ_HDR, st->pdu_total >> 10);
 +		{
 +			struct off_file *wf = write_to_take(s, st);
 +
 +			if (wf && wr_start(s, st, wf) == 0) {
++				ps2ip_trace_ev(TQ_STARTED, st->wr_left >> 10);
 +				st->hdr_have = 0;
 +				st->hdr_need = 0;
 +				continue;
@@ -3193,6 +3436,7 @@ diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 +{
 +	struct off_sock *st = sock_of(s);
 +
++	ps2ip_trace_ev(TQ_EE, 1);
 +	if (st)
 +		advance(s, st);
 +}
@@ -3205,6 +3449,7 @@ diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 +
 +	if (!st)
 +		return;
++	ps2ip_trace_ev(TQ_EE, 2);
 +	if (advance(s, st) == 0 && !st->closed && !st->deferred && st->stage_pos >= st->stage_len &&
 +	    st->fwd_left == 0) {
 +		st->closed = 1;

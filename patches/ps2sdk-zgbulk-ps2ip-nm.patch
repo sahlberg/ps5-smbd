@@ -34,6 +34,9 @@ frame in between). The sink tells how much of its buffer lies before where the d
 headroom()).
 ps2ip_trace_ev(), ps2ip_trace_get() (exports 64, 65): an event trace with the time (BULK_PROF builds; ps2ips'
 writer's events too), to see what waits on what.
+The bulk receive calls its sink's pump() (a new last member of struct bulk_sink, or NULL) while no frame waits, and
+spins instead of sleeping (it sleeps when the sink needs another thread, or nothing came for 2 ms); its delayed ACK
+goes by time (300 us without a frame), not by sleeps counted. Its frames' steps in the trace (codes 40-45).
 
 diff -ruN a/iop/tcpip/tcpip/Makefile b/iop/tcpip/tcpip/Makefile
 --- a/iop/tcpip/tcpip/Makefile
@@ -122,7 +125,22 @@ diff -ruN a/iop/tcpip/tcpip-netman/src/ps2ip.c b/iop/tcpip/tcpip-netman/src/ps2i
  #include "lwip/prot/dhcp.h"
  #include "lwip/netif.h"
  #include "lwip/dhcp.h"
-@@ -262,8 +265,1422 @@
+@@ -216,11 +219,14 @@
+ }
+ #endif
+ 
++void ps2ip_trace_ev(u32 ev, u32 arg);
++
+ err_t
+ ps2ip_input(PBuf* pInput,NetIF* pNetIF)
+ {
+ 	err_t result;
+ 
++	ps2ip_trace_ev(12 /* TR_LWIP_IN */, pInput->tot_len);
+ 	if((result = pNetIF->input(pInput, pNetIF)) != ERR_OK)
+ 		pbuf_free(pInput);
+ 
+@@ -262,8 +268,1472 @@
  	pbuf_free(packet);
  }
  
@@ -863,11 +881,20 @@ diff -ruN a/iop/tcpip/tcpip-netman/src/ps2ip.c b/iop/tcpip/tcpip-netman/src/ps2i
 +	void *ctx;
 +	u32 (*headroom)(void *ctx);			/* or NULL: bytes of the same buffer before where room()
 +							   points (lent for a frame's headers, put back after) */
++	int (*pump)(void *ctx);				/* or NULL: the sink's own work, a bounded step of it, while no
++							   frame waits (the drive written): 2 did something, 1 waits for
++							   the hardware (called again), 0 nothing to do, <0 another thread
++							   has to run first (the receive sleeps) */
 +};
 +
-+#define RECV_IDLE_US		100	/* no frame waiting: sleep (lower threads, the writer, run meanwhile) */
++#define RECV_IDLE_US		100	/* the receive sleeps (some 300 us, the IOP's alarms): its sink waits for a lower
++					   thread, or nothing came for RECV_SPIN_US */
++#define RECV_SPIN_US		2000	/* no frame and nothing for the sink to do: spun this long before sleeping */
++#define RECV_ACK_IDLE_US	300	/* no frame for this long with data not acknowledged: acknowledged */
 +/* the event trace (BULK_PROF): its codes, the bulk receive's (ps2ips' writer's from 16) */
-+enum { TR_FRAME = 1, TR_IDLE, TR_WAKE, TR_ACK, TR_NOROOM, TR_BEGIN, TR_END };
++enum { TR_FRAME = 1, TR_IDLE, TR_WAKE, TR_ACK, TR_NOROOM, TR_BEGIN, TR_END, TR_ENTER, TR_DIRECT, TR_LOCKED, TR_DRAINED, TR_LWIP_IN, TR_DRAIN_WAIT, TR_DRAIN_GOT,
++       /* (16-34 are ps2ips') */
++       TR_F_SEEN = 40, TR_F_DMA, TR_F_HDR, TR_F_SINK, TR_F_DONE, TR_ACK_END };
 +void ps2ip_trace_ev(u32 ev, u32 arg);
 +static inline void TraceStart(void);
 +#define RECV_ACK_EVERY		16	/* after the 32nd segment, an ACK every this many */
@@ -985,6 +1012,23 @@ diff -ruN a/iop/tcpip/tcpip-netman/src/ps2ip.c b/iop/tcpip/tcpip-netman/src/ps2i
 +	RecvAcked = nxt;
 +}
 +
++/* a clock for the receive's idle times: the timer's counter (36.864 per us), or the system time's */
++static inline u32 RecvTicks(void)
++{
++	return BulkTimer > 0 ? BulkClockFn() : BulkNowUs() * 37;
++}
++#define RECV_US(us)	((u32)(us) * 37)
++
++/* the sink's step between frames (none while the SMAP's Tx DMA has the channel: the step may take it) */
++static inline int RecvPump(const struct bulk_sink *sink)
++{
++	if (sink->pump == NULL)
++		return 0;
++	if (SmapTxDirectBusy())
++		return 1;
++	return sink->pump(sink->ctx);
++}
++
 +/* what lwIP holds of the connection, not yet read, into the sink (up to end), waiting for room as needed (the
 +   frames coming meanwhile wait in SMAP's buffer): nxt follows. -1 when no room came for seconds. */
 +static int RecvDrain(int s, const struct bulk_sink *sink, u32 *nxt, u32 end)
@@ -997,14 +1041,18 @@ diff -ruN a/iop/tcpip/tcpip-netman/src/ps2ip.c b/iop/tcpip/tcpip-netman/src/ps2i
 +		int n;
 +
 +		if (p == NULL || avail == 0) {
++			if (RecvPump(sink) > 0)
++				continue;	/* (the drive frees a buffer) */
 +			if (++waits > BULK_GIVEUP_US / RECV_IDLE_US)
 +				return -1;
 +			RecvStats.waits++;
++			ps2ip_trace_ev(TR_DRAIN_WAIT, 0);
 +			DelayThread(RECV_IDLE_US);
 +			continue;
 +		}
 +		waits = 0;
 +		n = lwip_recv(s, p, LWIP_MIN(avail, end - *nxt), MSG_DONTWAIT);
++		ps2ip_trace_ev(TR_DRAIN_GOT, n > 0 ? (u32)n : 0);
 +		if (n <= 0)
 +			break;
 +		sink->took(sink->ctx, (u32)n);
@@ -1072,8 +1120,11 @@ diff -ruN a/iop/tcpip/tcpip-netman/src/ps2ip.c b/iop/tcpip/tcpip-netman/src/ps2i
 +	int result = -1, pass = 0, spins = 0, progressed = 0;
 +
 +	BulkTimerInit();
++	ps2ip_trace_ev(TR_ENTER, len >> 10);
 +	SmapDirectBegin();
++	ps2ip_trace_ev(TR_DIRECT, 0);
 +	LOCK_TCPIP_CORE();
++	ps2ip_trace_ev(TR_LOCKED, 0);
 +	sock = lwip_socket_dbg_get_socket(s);
 +	pcb = (sock != NULL && sock->conn != NULL && NETCONNTYPE_GROUP(netconn_type(sock->conn)) == NETCONN_TCP) ?
 +	          sock->conn->pcb.tcp : NULL;
@@ -1099,6 +1150,7 @@ diff -ruN a/iop/tcpip/tcpip-netman/src/ps2ip.c b/iop/tcpip/tcpip-netman/src/ps2i
 +	UNLOCK_TCPIP_CORE();
 +
 +	/* what lwIP holds first (nothing new reaches it now) */
++	ps2ip_trace_ev(TR_DRAINED, 0);
 +	if (RecvDrain(s, sink, &nxt, end) < 0) {
 +		RecvSync(s, pcb, nxt);
 +		SmapTxDirect(NULL, NULL, 0);
@@ -1130,13 +1182,20 @@ diff -ruN a/iop/tcpip/tcpip-netman/src/ps2ip.c b/iop/tcpip/tcpip-netman/src/ps2i
 +		n = SmapRxDirectNext(NULL);	/* (its headers below: with its data in one DMA, or by themselves) */
 +		BulkStats.r_looks++;
 +		if (n <= 0) {
-+			/* nothing now: room freed meanwhile (the writer) reopens a window that had closed, or nearly */
++			/* nothing now: the sink's step (the drive), and room freed meanwhile reopens a window that had
++			   closed, or nearly. The receive spins (the CPU is its: the drive is written from here), and
++			   sleeps only when the sink needs another thread or nothing at all came for RECV_SPIN_US */
++			int pr = RecvPump(sink);
++			u32 now = RecvTicks();
++
++			if (idle == 0)
++				idle = now | 1;
 +			w = RecvWindow(sink, nxt, end);
 +			if (TCP_SEQ_GT(nxt + w, edge) && (edge - nxt < 4 * 1460 || nxt + w - edge >= 8 * 1460)) {
 +				edge = nxt + w;
 +				RecvAck(nxt, w);
 +				RecvStats.wupd++;
-+			} else if (++idle >= 2 && RecvAcked != nxt) {
++			} else if (now - idle >= RECV_US(RECV_ACK_IDLE_US) && RecvAcked != nxt) {
 +				/* the client has stopped sending (some 0.3 ms with nothing: its congestion window is spent)
 +				   with data of it not acknowledged: acknowledged now, the delayed ACK a receiver owes. The
 +				   ACKs above go by counts of segments; a client in slow start (a new connection) or after a
@@ -1147,25 +1206,28 @@ diff -ruN a/iop/tcpip/tcpip-netman/src/ps2ip.c b/iop/tcpip/tcpip-netman/src/ps2i
 +				RecvAck(nxt, edge - nxt);
 +				RecvStats.idle_acks++;
 +			}
-+			if ((++spins & 63) == 0) {
-+				u32 now = BulkNowUs();
++			if ((++spins & 1023) == 0) {
++				u32 t = BulkNowUs();
 +
 +				if (progressed) {
-+					last_progress = now;
++					last_progress = t;
 +					progressed = 0;
-+				} else if (BulkSince(now, last_progress) > BULK_GIVEUP_US) {
++				} else if (BulkSince(t, last_progress) > BULK_GIVEUP_US) {
 +					why = 1;
 +					break;	/* the client went silent */
 +				}
 +			}
++			if (pr > 0 || (pr == 0 && now - idle < RECV_US(RECV_SPIN_US)))
++				continue;
 +			tq = BulkClock();
-+			ps2ip_trace_ev(TR_IDLE, 0);
++			ps2ip_trace_ev(TR_IDLE, (u32)(pr & 0xff));
 +			DelayThread(RECV_IDLE_US);
 +			ps2ip_trace_ev(TR_WAKE, 0);
 +			BulkProf(r_idle, tq);
 +			continue;
 +		}
 +		idle = 0;
++		ps2ip_trace_ev(TR_F_SEEN, (u32)n);
 +		BulkStats.r_frames++;
 +		/* the frame whole by one DMA, its headers into the hexp bytes before where its data goes (lent from the
 +		   buffer, put back): when it is the connection's next segment, its data is in place already. A frame's
@@ -1186,6 +1248,7 @@ diff -ruN a/iop/tcpip/tcpip-netman/src/ps2ip.c b/iop/tcpip/tcpip-netman/src/ps2i
 +				memcpy(p - hexp, lent, hexp);
 +			}
 +		}
++		ps2ip_trace_ev(TR_F_DMA, fast != NULL);
 +		if (fast == NULL)
 +			SmapRxDirectHdr(hdr);
 +		BulkProf(r_next, tl);
@@ -1266,12 +1329,15 @@ diff -ruN a/iop/tcpip/tcpip-netman/src/ps2ip.c b/iop/tcpip/tcpip-netman/src/ps2i
 +				}
 +			}
 +			RecvStats.waits++;
++			if (RecvPump(sink) > 0)
++				continue;	/* (the drive frees a buffer) */
 +			ps2ip_trace_ev(TR_NOROOM, sink->space(sink->ctx) >> 4);
 +			DelayThread(RECV_IDLE_US);
 +			ps2ip_trace_ev(TR_WAKE, 1);
 +			continue;
 +		}
 +		k = 0;
++		ps2ip_trace_ev(TR_F_HDR, 0);
 +		if (fast != NULL && h == hexp && take == plen && plen == (u32)n - hexp) {
 +			/* its data where it belongs already (the one DMA above) */
 +			tq = BulkClock();
@@ -1319,6 +1385,7 @@ diff -ruN a/iop/tcpip/tcpip-netman/src/ps2ip.c b/iop/tcpip/tcpip-netman/src/ps2i
 +				break;
 +			}
 +		}
++		ps2ip_trace_ev(TR_F_SINK, 0);
 +		nxt += k;
 +		progressed = 1;
 +		if (k < take) {
@@ -1347,6 +1414,7 @@ diff -ruN a/iop/tcpip/tcpip-netman/src/ps2ip.c b/iop/tcpip/tcpip-netman/src/ps2i
 +			if (TCP_SEQ_GT(nxt + w, edge))
 +				edge = nxt + w;
 +			RecvAck(nxt, edge - nxt);
++			ps2ip_trace_ev(TR_ACK_END, 0);
 +		}
 +		if (pass)
 +			break;

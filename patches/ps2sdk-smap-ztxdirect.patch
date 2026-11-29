@@ -22,6 +22,8 @@ ps2-smbd's changes to the SMAP driver (built from ps2sdk's source with lwIP on t
 - SmapRxDirectNext(NULL) finds the next frame without reading it; SmapRxDirectHdr() (16) reads its headers,
   SmapRxDirectWhole() (17) the whole frame from its start to the caller's buffer, its whole 64-byte blocks by DMA
   and the rest by PIO (a DMA past a frame's end hung the IOP: SMAP waits for data that has not come).
+- No SMAP interrupts while a bulk send or receive has Tx and Rx (SmapDirectBegin(), SmapTxDirect()): it polls;
+  their end wakes the driver's thread, which enables them again.
 
 diff -ruN a/iop/network/smap/src/exports.tab b/iop/network/smap/src/exports.tab
 --- a/iop/network/smap/src/exports.tab
@@ -140,7 +142,7 @@ diff -ruN a/iop/network/smap/src/smap.c b/iop/network/smap/src/smap.c
          SmapDrivPrivData->TxDNVBDIndex++;
          SmapDrivPrivData->NumPacketsInTx--;
      }
-@@ -470,6 +471,293 @@
+@@ -470,6 +471,297 @@
  }
  
  #ifdef SMAP_RX_PACKETS_POLLING_MODE
@@ -234,6 +236,8 @@ diff -ruN a/iop/network/smap/src/smap.c b/iop/network/smap/src/smap.c
 +    t_call = SmapProfClock();
 +    if (!SmapTxTryLock())
 +        return 0;
++    if (!SmapDirectActive)
++        SpdIntrDisable(DEV9_SMAP_ALL_INTR_MASK);	/* (as SmapDirectBegin()) */
 +    SmapDirectActive = 1;
 +    /* the frame of the last call: its DMA has had the time between the calls */
 +    SmapTxFinish(SmapDrivPrivData);
@@ -349,6 +353,8 @@ diff -ruN a/iop/network/smap/src/smap.c b/iop/network/smap/src/smap.c
 +{
 +    while (!SmapTxTryLock())
 +        DelayThread(100);
++    /* no SMAP interrupts while the caller polls (the driver's thread, above it, woke for them) */
++    SpdIntrDisable(DEV9_SMAP_ALL_INTR_MASK);
 +    SmapDirectActive = 1;
 +    SmapTxBusy       = 0;
 +}
@@ -434,7 +440,7 @@ diff -ruN a/iop/network/smap/src/smap.c b/iop/network/smap/src/smap.c
  static unsigned int RxIntrPollingTimerCB(struct SmapDriverData *SmapDrivPrivData)
  {
      iSetEventFlag(SmapDrivPrivData->Dev9IntrEventFlag, SMAP_EVENT_INTR);
-@@ -557,7 +845,14 @@
+@@ -557,7 +849,14 @@
                      }
                      if (IntrReg & SMAP_INTR_RXEND) {
                          SMAP_REG16(SMAP_R_INTR_CLR) = SMAP_INTR_RXEND;
@@ -450,7 +456,7 @@ diff -ruN a/iop/network/smap/src/smap.c b/iop/network/smap/src/smap.c
                      }
                      if (IntrReg & SMAP_INTR_RXDNV) {
                          SMAP_REG16(SMAP_R_INTR_CLR) = SMAP_INTR_RXDNV;
-@@ -568,18 +863,43 @@
+@@ -568,18 +867,42 @@
                      }
                      if (IntrReg & SMAP_INTR_TXDNV) {
                          SMAP_REG16(SMAP_R_INTR_CLR) = SMAP_INTR_TXDNV;
@@ -491,16 +497,15 @@ diff -ruN a/iop/network/smap/src/smap.c b/iop/network/smap/src/smap.c
  
              // TXDNV is not enabled here, but only when frames are transmitted.
 +            if (SmapDirectActive) {
-+                /* a bulk send polls Rx itself (SmapRxPoll()): no Rx interrupts, no polling alarm; and the line is
-+                   busy, no link check */
-+                SpdIntrEnable(SMAP_INTR_EMAC3 | SMAP_INTR_RXDNV);
++                /* a bulk send or receive polls SMAP itself: no interrupts at all (its end wakes this thread, which
++                   enables them again), no polling alarm; and the line is busy, no link check */
 +                counter = 3;
 +                continue;
 +            }
  #ifdef SMAP_RX_PACKETS_POLLING_MODE
              SpdIntrEnable(SMAP_INTR_EMAC3 | SMAP_INTR_RXDNV);
  
-@@ -600,11 +920,7 @@
+@@ -600,11 +923,7 @@
              SpdIntrEnable(DEV9_SMAP_INTR_MASK2);
  #endif
  
@@ -513,7 +518,7 @@ diff -ruN a/iop/network/smap/src/smap.c b/iop/network/smap/src/smap.c
  
              // Do the link check, only if there has not been any incoming traffic in a while.
              if (PacketCount) {
-@@ -1627,7 +1943,7 @@
+@@ -1627,7 +1946,7 @@
  
      SMAP_EMAC3_SET32(SMAP_R_EMAC3_INTER_FRAME_GAP, 4);
      // Tx threshold, (12+1)*64=832.
