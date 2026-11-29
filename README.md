@@ -46,8 +46,9 @@ Build options besides the address:
   the hard drive too, whose DMA shares DEV9's channel with the adapter's (`patches/ps2sdk-dev9-dmalock.patch`;
   tried in PCSX2 so far, not on a fat PS2). WRITEs to files open for writing are taken on the IOP too: their
   data goes into the same buffers and a writer thread writes it, each WRITE answered once its data is written
-  (null uploads from a wired client: about 2.3 MB/s, from 1.2; the TCP receive window is 12 segments, what the
-  network adapter's receive buffer holds). Made for one client on one connection:
+  (null uploads from a wired client: about 10.5 MB/s, from 1.2): the IOP takes their frames from the network
+  adapter itself and acknowledges them, past lwIP, the window set by its free buffers. Otherwise the TCP receive
+  window is 12 segments, what the adapter's receive buffer holds. Made for one client on one connection:
   one IOP thread answers the READs of all connections, so while it waits for a slow drive the others wait too.
 - `PS2_EXEC=1` (testing): a new build can be started from the network. Upload it to a share as
   `smbd-exec-NAME.elf` and read it, or log in as user `smbd-exec-NAME`; user `smbd-reload` starts

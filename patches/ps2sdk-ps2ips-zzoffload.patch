@@ -15,6 +15,9 @@ full buffer with the EE's fd, and each WRITE is answered when all its data is wr
 While every buffer waits for the drive, nothing more is taken from lwIP: its receive window closes and the
 client waits. Before any other PDU goes to the EE, the WRITEs taken so far are written. Files whose writes are
 dropped (fd -1, ps2-smbd's smbd-null) take the data and answer at once.
+The rest of a WRITE of 8 KiB or more is taken past lwIP (ps2ip_bulk_recv(), patches/ps2sdk-zgbulk-ps2ip-nm.patch)
+into the ring: each buffer's data placed so that the frames' payloads line up for SMAP's DMA, and moved back to
+where the drive wants it (whole sectors from aligned memory) by the writer, which runs below the RPC thread.
 - select() advances such sockets and reports them readable only for bytes meant for the EE.
 - "Nothing now" reaches the EE's recv() as EAGAIN (the ps2ips glue made every failure ENFILE).
 - A connection the offload found reset keeps reporting ECONNRESET through getsockopt(SO_ERROR): lwIP hands
@@ -158,7 +161,7 @@ diff -ruN a/iop/tcpip/tcpips/Makefile b/iop/tcpip/tcpips/Makefile
 diff -ruN a/iop/tcpip/tcpips/src/bulk_min.h b/iop/tcpip/tcpips/src/bulk_min.h
 --- a/iop/tcpip/tcpips/src/bulk_min.h
 +++ b/iop/tcpip/tcpips/src/bulk_min.h
-@@ -0,0 +1,26 @@
+@@ -0,0 +1,39 @@
 +/* ps2-smbd's bulk path in our ps2ip-nm.irx (exports 58, 59 of its ps2ip table; not in ps2sdk) */
 +#ifndef BULK_MIN_H
 +#define BULK_MIN_H
@@ -179,10 +182,23 @@ diff -ruN a/iop/tcpip/tcpips/src/bulk_min.h b/iop/tcpip/tcpips/src/bulk_min.h
 +};
 +/* hdr_len bytes of hdr, then data_len bytes of src: 0 acknowledged, -2 not started (nothing sent), -1 failed */
 +extern int ps2ip_bulk_send(int s, const void *hdr, u32 hdr_len, u32 data_len, const struct bulk_source *src);
++/* Where a bulk receive's data goes: room() gives where the next bytes go (the first at an address of align mod 4
++   when it starts a buffer) and how many fit (NULL: no room now), took() says n bytes were put there, space() the
++   bytes it can take now (the window). The same struct as ps2ip-nm's. */
++struct bulk_sink
++{
++	u8 *(*room)(void *ctx, u32 align, u32 *avail);
++	void (*took)(void *ctx, u32 n);
++	u32 (*space)(void *ctx);
++	void *ctx;
++};
++/* the next len bytes of socket s into sink, past lwIP: 0 all taken, -2 not started (through lwIP for now), -1 failed */
++extern int ps2ip_bulk_recv(int s, u32 len, const struct bulk_sink *sink);
 +
 +#define I_ps2ip_bulk_hook DECLARE_IMPORT(58, ps2ip_bulk_hook)
 +#define I_ps2ip_bulk_stats DECLARE_IMPORT(59, ps2ip_bulk_stats)
 +#define I_ps2ip_bulk_send DECLARE_IMPORT(60, ps2ip_bulk_send)
++#define I_ps2ip_bulk_recv DECLARE_IMPORT(61, ps2ip_bulk_recv)
 +
 +#endif
 diff -ruN a/iop/tcpip/tcpips/src/imports.lst b/iop/tcpip/tcpips/src/imports.lst
@@ -196,17 +212,18 @@ diff -ruN a/iop/tcpip/tcpips/src/imports.lst b/iop/tcpip/tcpips/src/imports.lst
  thbase_IMPORTS_end
  
  stdio_IMPORTS_start
-@@ -50,6 +51,9 @@
+@@ -50,6 +51,10 @@
  I_lwip_select
  I_lwip_ioctl
  I_ps2ip_getconfig
 +I_ps2ip_bulk_hook
 +I_ps2ip_bulk_stats
 +I_ps2ip_bulk_send
++I_ps2ip_bulk_recv
  I_ps2ip_setconfig
  #ifdef PS2IP_DNS
  I_lwip_gethostbyname
-@@ -57,3 +61,23 @@
+@@ -57,3 +62,23 @@
  I_dns_getserver
  #endif
  ps2ip_IMPORTS_end
@@ -275,7 +292,7 @@ diff -ruN a/iop/tcpip/tcpips/src/irx_imports.h b/iop/tcpip/tcpips/src/irx_import
 diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 --- a/iop/tcpip/tcpips/src/offload.c
 +++ b/iop/tcpip/tcpips/src/offload.c
-@@ -0,0 +1,1356 @@
+@@ -0,0 +1,1475 @@
 +/*
 + * ps2-smbd's SMB2 offload (not in ps2sdk). For a socket the EE has enabled, ps2ips reads the TCP stream
 + * itself and splits it into SMB2 PDUs (a 4-byte length, the 64-byte header, the command's fixed part).
@@ -337,7 +354,9 @@ diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 +#define WR_RESP_MAX		16			/* WRITEs taken here and not yet answered, all sockets */
 +#define WR_WAIT_US		200
 +#define WR_WAIT_MAX		25000			/* waits of WR_WAIT_US for the drive: 5 s, then give up */
-+#define WRITER_PRIO		0x2c			/* above the RPC thread (0x30), which waits on it */
++#define WRITER_PRIO		0x34			/* below the RPC thread (0x30), whose bulk receive must keep up with
++							   the network; it sleeps whenever no frame waits */
++#define RECV_DIRECT_MIN		8192			/* WRITE data left to take past lwIP (ps2ip_bulk_recv()) */
 +#define WR_DATA_WAIT_US		100000			/* a WRITE's data waited for here, up to WR_DATA_WAITS times */
 +#define WR_DATA_WAITS		50
 +
@@ -378,7 +397,8 @@ diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 +	s64 wr_off, wr_buf_off;
 +	struct off_file *wr_file;
 +	int wr_buf, wr_resp;
-+	u32 wr_lead, wr_fill;
++	u32 wr_lead, wr_shift, wr_fill;		/* wr_shift: the data placed this much later (the bulk receive's DMA
++						   lines it up with the frame); the writer moves it back */
 +	/* counters, for OFFLOAD_OP_STATS */
 +	u32 reads, read_kb, passed, errors, writes, write_kb;
 +};
@@ -666,9 +686,41 @@ diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 +static struct wr_resp WrResp[WR_RESP_MAX];
 +static struct {
 +	int buf, fd, resp;
-+	u32 lead, len;
++	u32 lead, shift, len;
 +	s64 off;
 +} WrJob[RING_BUFS];
++
++/* n bytes from src to dst a few bytes before it (overlapping): words stored aligned, loaded as they lie */
++typedef struct {
++	u32 v;
++} __attribute__((packed)) unaligned_u32;
++
++static void shift_down(u8 *dst, const u8 *src, u32 n)
++{
++	u32 *d;
++	const unaligned_u32 *s;
++
++	while (n > 0 && ((u32)dst & 3) != 0) {
++		*dst++ = *src++;
++		n--;
++	}
++	d = (u32 *)dst;
++	s = (const unaligned_u32 *)src;
++	for (; n >= 16; n -= 16, d += 4, s += 4) {
++		u32 a = s[0].v, b = s[1].v, c = s[2].v, e = s[3].v;
++
++		d[0] = a;
++		d[1] = b;
++		d[2] = c;
++		d[3] = e;
++	}
++	for (; n >= 4; n -= 4)
++		*d++ = (s++)->v;
++	dst = (u8 *)d;
++	src = (const u8 *)s;
++	while (n-- > 0)
++		*dst++ = *src++;
++}
 +static volatile unsigned int WrHead, WrTail;	/* WrJob[] taken by the writer, queued */
 +static int WrSema = -1, WrThreadId = -1;
 +
@@ -681,8 +733,13 @@ diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 +			int k = WrHead % RING_BUFS, n = -1, intr;
 +			struct wr_resp *r = &WrResp[WrJob[k].resp];
 +
++			u8 *data = Ring[WrJob[k].buf].data + WrJob[k].lead;
++
++			/* the file system writes whole sectors by DMA from aligned memory (the hard drive) */
++			if (WrJob[k].shift)
++				shift_down(data, data + WrJob[k].shift, WrJob[k].len);
 +			if (file_seek(WrJob[k].fd, WrJob[k].off, 0 /* SEEK_SET */) == WrJob[k].off)
-+				n = iomanX_write(WrJob[k].fd, Ring[WrJob[k].buf].data + WrJob[k].lead, (int)WrJob[k].len);
++				n = iomanX_write(WrJob[k].fd, data, (int)WrJob[k].len);
 +			CpuSuspendIntr(&intr);
 +			if (n != (int)WrJob[k].len && r->status == 0)
 +				r->status = (n >= 0 || n == -28 /* ENOSPC */) ? STATUS_DISK_FULL : STATUS_UNEXPECTED_IO;
@@ -716,12 +773,12 @@ diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 +	return 0;
 +}
 +
-+/* a free ring buffer for a WRITE's data, waiting for the drive to free one: its index, or -1 */
-+static int wr_take_buf(void)
++/* a free ring buffer for a WRITE's data, waiting up to max_waits for the drive to free one: its index, or -1 */
++static int wr_take_buf(int max_waits)
 +{
 +	int i, intr, waits;
 +
-+	for (waits = 0; waits < WR_WAIT_MAX; waits++) {
++	for (waits = 0;; waits++) {
 +		CpuSuspendIntr(&intr);
 +		for (i = 0; i < RingCount; i++)
 +			if (Ring[i].state == RING_FREE) {
@@ -732,12 +789,13 @@ diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 +		CpuResumeIntr(intr);
 +		if (i < RingCount)
 +			return i;
++		if (waits >= max_waits)
++			return -1;
 +		DelayThread(WR_WAIT_US);
 +	}
-+	return -1;
 +}
 +
-+static void wr_queue(int buf, int fd, s64 off, u32 lead, u32 len, int resp)
++static void wr_queue(int buf, int fd, s64 off, u32 lead, u32 shift, u32 len, int resp)
 +{
 +	int k = WrTail % RING_BUFS, intr;
 +
@@ -745,6 +803,7 @@ diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 +	WrJob[k].fd = fd;
 +	WrJob[k].off = off;
 +	WrJob[k].lead = lead;
++	WrJob[k].shift = shift;
 +	WrJob[k].len = len;
 +	WrJob[k].resp = resp;
 +	CpuSuspendIntr(&intr);
@@ -1165,7 +1224,7 @@ diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 +		return out_buf + NB_HDR + SMB2_HDR + 16;
 +	}
 +	if (!st->wr_buf) {
-+		int b = wr_take_buf();
++		int b = wr_take_buf(WR_WAIT_MAX);
 +
 +		if (b < 0)
 +			return NULL;
@@ -1173,10 +1232,65 @@ diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 +		st->wr_buf_off = st->wr_off;
 +		/* the data where the file system writes whole sectors from aligned memory (the hard drive's DMA) */
 +		st->wr_lead = (u32)(st->wr_off & (RING_ALIGN - 1));
++		st->wr_shift = 0;
 +		st->wr_fill = 0;
 +	}
-+	*room = MIN(st->wr_left, RING_BUF_SIZE - st->wr_lead - st->wr_fill);
-+	return Ring[st->wr_buf - 1].data + st->wr_lead + st->wr_fill;
++	*room = MIN(st->wr_left, RING_BUF_SIZE - st->wr_lead - st->wr_shift - st->wr_fill);
++	return Ring[st->wr_buf - 1].data + st->wr_lead + st->wr_shift + st->wr_fill;
++}
++
++/* ---- the sink of a bulk receive (ps2ip_bulk_recv()): the WRITE's data straight from the network adapter ----
++   room() places a new buffer's data so that its first byte is at an address of the given alignment mod 4 (where
++   the frame's payload lines up for SMAP's DMA; 4: any): wr_shift bytes later than where the drive wants it,
++   moved back by the writer (a frame whose payload does not line up with a buffer already started is copied in
++   by the bulk receive instead). It does not wait: the window offered never exceeds space(). */
++static u8 *sink_room(void *ctx, u32 align, u32 *avail)
++{
++	struct off_sock *st = (struct off_sock *)ctx;
++
++	if (st->wr_file->fd < 0) {
++		out_zeroed = -1;
++		*avail = MIN(st->wr_left, CHUNK - 4);
++		return out_buf + NB_HDR + SMB2_HDR + 16 + (align & 3);	/* (84: aligned) dropped */
++	}
++	if (st->wr_buf && st->wr_fill == 0 && align < 4)
++		st->wr_shift = (align - st->wr_lead) & 3;	/* nothing in it yet: placed anew */
++	if (!st->wr_buf) {
++		int b = wr_take_buf(0);
++
++		if (b < 0)
++			return NULL;
++		st->wr_buf = b + 1;
++		st->wr_buf_off = st->wr_off;
++		st->wr_lead = (u32)(st->wr_off & (RING_ALIGN - 1));
++		st->wr_shift = (align < 4) ? (align - st->wr_lead) & 3 : 0;	/* (Ring[].data is aligned) */
++		st->wr_fill = 0;
++	}
++	*avail = MIN(st->wr_left, RING_BUF_SIZE - st->wr_lead - st->wr_shift - st->wr_fill);
++	return Ring[st->wr_buf - 1].data + st->wr_lead + st->wr_shift + st->wr_fill;
++}
++
++static void wr_took(struct off_sock *st, u32 n);
++
++static void sink_took(void *ctx, u32 n)
++{
++	wr_took((struct off_sock *)ctx, n);
++}
++
++static u32 sink_space(void *ctx)
++{
++	struct off_sock *st = (struct off_sock *)ctx;
++	u32 space = 0;
++	int i;
++
++	if (st->wr_file->fd < 0)
++		return 0xffff;
++	if (st->wr_buf)
++		space += RING_BUF_SIZE - st->wr_lead - 3 - st->wr_fill;	/* (wr_shift may still change by up to 3) */
++	for (i = 0; i < RingCount; i++)
++		if (Ring[i].state == RING_FREE)
++			space += RING_BUF_SIZE - RING_ALIGN - 4;	/* what a new buffer takes at least */
++	return space;
 +}
 +
 +/* n of the WRITE's bytes put where wr_room() said: a full buffer, or the last, to the writer */
@@ -1186,8 +1300,9 @@ diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 +	st->wr_off += n;
 +	if (st->wr_file->fd >= 0) {
 +		st->wr_fill += n;
-+		if (st->wr_lead + st->wr_fill == RING_BUF_SIZE || st->wr_left == 0) {
-+			wr_queue(st->wr_buf - 1, st->wr_file->fd, st->wr_buf_off, st->wr_lead, st->wr_fill, st->wr_resp);
++		if (st->wr_lead + st->wr_shift + st->wr_fill == RING_BUF_SIZE || st->wr_left == 0) {
++			wr_queue(st->wr_buf - 1, st->wr_file->fd, st->wr_buf_off, st->wr_lead, st->wr_shift, st->wr_fill,
++			         st->wr_resp);
 +			st->wr_buf = 0;
 +		}
 +	}
@@ -1287,6 +1402,27 @@ diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 +			return taken;
 +		if (wr_pending(s, 0))
 +			wr_answer(s, st);
++		if (st->wr_left >= RECV_DIRECT_MIN) {
++			/* the rest of a large WRITE straight from the network adapter (-2: lwIP holds some of it, or
++			   data of ours it has to see acknowledged: through lwIP for now) */
++			struct bulk_sink sink;
++			int r;
++
++			sink.room = sink_room;
++			sink.took = sink_took;
++			sink.space = sink_space;
++			sink.ctx = st;
++			r = ps2ip_bulk_recv(s, st->wr_left, &sink);
++			if (r == 0) {
++				taken++;	/* (bytes came, not through lwIP) */
++				continue;
++			}
++			if (r == -1) {
++				st->closed = 1;
++				st->closed_ret = -1;
++				return taken;
++			}
++		}
 +		if (st->wr_left > 0) {
 +			/* a WRITE's data, into a buffer (waiting for the drive to free one) */
 +			u32 room;

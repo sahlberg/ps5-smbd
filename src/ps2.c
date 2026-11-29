@@ -1128,7 +1128,7 @@ int ps2_offload_register(int sock, const uint8_t file_id[16], uint64_t session_i
 void ps2_offload_unregister(int sock, const uint8_t file_id[16])
 {
 	uint8_t arg[16];
-	uint32_t st[6], b[12] = { 0 }; /* ps2ips' offload_stats; ps2ip-nm's bulk counters */
+	uint32_t st[6], b[18] = { 0 }; /* ps2ips' offload_stats; ps2ip-nm's bulk counters */
 	int s = ps2sdk_get_iop_fd(sock);
 
 	if (s < 0)
@@ -1139,11 +1139,14 @@ void ps2_offload_unregister(int sock, const uint8_t file_id[16])
 	    ps2ip_offload(OFFLOAD_OP_BULK, s, b, sizeof(b)) == 0)
 		smbd_log("offload on socket %d: %lu READs answered on the IOP (%lu KiB), %lu WRITEs taken (%lu KiB), %lu "
 		         "PDUs to the EE, %lu drive errors; bulk: %lu segments in %lu ms, %lu of %lu pure ACKs taken, %lu "
-		         "sent again, %lu timeouts, %lu waits for the drive",
+		         "sent again, %lu timeouts, %lu waits for the drive; received past lwIP: %lu segments, %lu ACKs, %lu "
+		         "dropped, %lu window updates, %lu frames to lwIP, %lu copied in, %lu waits for room",
 		         sock, (unsigned long)st[0], (unsigned long)st[1], (unsigned long)st[4], (unsigned long)st[5],
 		         (unsigned long)st[2], (unsigned long)st[3],
 		         (unsigned long)b[3], (unsigned long)b[6] / 1000, (unsigned long)b[1], (unsigned long)b[0],
-		         (unsigned long)b[7], (unsigned long)b[8], (unsigned long)b[10]);
+		         (unsigned long)b[7], (unsigned long)b[8], (unsigned long)b[10], (unsigned long)b[11],
+		         (unsigned long)b[12], (unsigned long)b[13], (unsigned long)b[14], (unsigned long)b[15],
+		         (unsigned long)b[16], (unsigned long)b[17]);
 }
 #endif
 
