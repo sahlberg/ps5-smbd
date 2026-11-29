@@ -292,7 +292,7 @@ diff -ruN a/iop/tcpip/tcpips/src/irx_imports.h b/iop/tcpip/tcpips/src/irx_import
 diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 --- a/iop/tcpip/tcpips/src/offload.c
 +++ b/iop/tcpip/tcpips/src/offload.c
-@@ -0,0 +1,1475 @@
+@@ -0,0 +1,1477 @@
 +/*
 + * ps2-smbd's SMB2 offload (not in ps2sdk). For a socket the EE has enabled, ps2ips reads the TCP stream
 + * itself and splits it into SMB2 PDUs (a 4-byte length, the 64-byte header, the command's fixed part).
@@ -471,6 +471,8 @@ diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 +#define RING_BUFS		8			/* fewer when the IOP has not the memory */
 +#define RING_RESERVE		(128 * 1024)		/* IOP memory left to the others */
 +#define RING_ALIGN		4096			/* where a reading starts in the file */
++#define RING_SLACK		64			/* past RING_BUF_SIZE: a WRITE's data placed up to 3 bytes later (the
++							   bulk receive's DMA) still ends where the drive's sectors do */
 +#define RING_FREE		0
 +#define RING_READING		1
 +#define RING_FULL		2
@@ -560,9 +562,9 @@ diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 +	if (Reader.thread >= 0)
 +		return 0;
 +	for (i = 0; i < RING_BUFS; i++) {
-+		if (QueryMaxFreeMemSize() < RING_BUF_SIZE + RING_RESERVE)
++		if (QueryMaxFreeMemSize() < RING_BUF_SIZE + RING_SLACK + RING_RESERVE)
 +			break;
-+		Ring[i].data = AllocSysMemory(0 /* ALLOC_FIRST */, RING_BUF_SIZE, NULL);
++		Ring[i].data = AllocSysMemory(0 /* ALLOC_FIRST */, RING_BUF_SIZE + RING_SLACK, NULL);
 +		if (Ring[i].data == NULL)
 +			break;
 +		Ring[i].state = RING_FREE;
@@ -1235,7 +1237,7 @@ diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 +		st->wr_shift = 0;
 +		st->wr_fill = 0;
 +	}
-+	*room = MIN(st->wr_left, RING_BUF_SIZE - st->wr_lead - st->wr_shift - st->wr_fill);
++	*room = MIN(st->wr_left, RING_BUF_SIZE - st->wr_lead - st->wr_fill);
 +	return Ring[st->wr_buf - 1].data + st->wr_lead + st->wr_shift + st->wr_fill;
 +}
 +
@@ -1266,7 +1268,7 @@ diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 +		st->wr_shift = (align < 4) ? (align - st->wr_lead) & 3 : 0;	/* (Ring[].data is aligned) */
 +		st->wr_fill = 0;
 +	}
-+	*avail = MIN(st->wr_left, RING_BUF_SIZE - st->wr_lead - st->wr_shift - st->wr_fill);
++	*avail = MIN(st->wr_left, RING_BUF_SIZE - st->wr_lead - st->wr_fill);
 +	return Ring[st->wr_buf - 1].data + st->wr_lead + st->wr_shift + st->wr_fill;
 +}
 +
@@ -1286,10 +1288,10 @@ diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 +	if (st->wr_file->fd < 0)
 +		return 0xffff;
 +	if (st->wr_buf)
-+		space += RING_BUF_SIZE - st->wr_lead - 3 - st->wr_fill;	/* (wr_shift may still change by up to 3) */
++		space += RING_BUF_SIZE - st->wr_lead - st->wr_fill;
 +	for (i = 0; i < RingCount; i++)
 +		if (Ring[i].state == RING_FREE)
-+			space += RING_BUF_SIZE - RING_ALIGN - 4;	/* what a new buffer takes at least */
++			space += RING_BUF_SIZE - RING_ALIGN;	/* what a new buffer takes at least */
 +	return space;
 +}
 +
@@ -1300,7 +1302,7 @@ diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 +	st->wr_off += n;
 +	if (st->wr_file->fd >= 0) {
 +		st->wr_fill += n;
-+		if (st->wr_lead + st->wr_shift + st->wr_fill == RING_BUF_SIZE || st->wr_left == 0) {
++		if (st->wr_lead + st->wr_fill == RING_BUF_SIZE || st->wr_left == 0) {
 +			wr_queue(st->wr_buf - 1, st->wr_file->fd, st->wr_buf_off, st->wr_lead, st->wr_shift, st->wr_fill,
 +			         st->wr_resp);
 +			st->wr_buf = 0;

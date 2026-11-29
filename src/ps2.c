@@ -1224,6 +1224,16 @@ void ps2_offload_connection(int fd)
 		         (unsigned long)f[4], (unsigned long)f[5], (unsigned long)f[6], (unsigned long)(f[7] >> 16),
 		         (unsigned long)(f[7] & 0xffff), (long)(int32_t)f[9], (unsigned long)(f[10] >> 16),
 		         (unsigned long)(f[10] & 0xffff));
+	/* and a bulk receive that failed */
+	memset(f, 0, sizeof(f));
+	f[0] = 0xFA12;
+	if (ps2ip_offload(OFFLOAD_OP_BULK, s, f, sizeof(f)) == 0 && f[0] != 0)
+		smbd_log("offload: a bulk receive failed (%lx): %lu bytes, %lu taken, window left %ld, %lu segments, last "
+		         "segment at %ld from where it was, flags/length %08lx, %lu dropped, %lu waits, %lu to lwIP, %lu "
+		         "copied in, ACKs failed/sent %08lx",
+		         (unsigned long)f[0], (unsigned long)f[1], (unsigned long)f[2], (long)(int32_t)f[3],
+		         (unsigned long)f[4], (long)(int32_t)f[5], (unsigned long)f[6], (unsigned long)f[7],
+		         (unsigned long)f[8], (unsigned long)f[9], (unsigned long)f[10], (unsigned long)f[11]);
 }
 
 int ps2_offload_register(int sock, const uint8_t file_id[16], uint64_t session_id, uint32_t tree_id, int fd,
