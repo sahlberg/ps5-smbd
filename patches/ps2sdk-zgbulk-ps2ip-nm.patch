@@ -165,7 +165,7 @@ diff -ruN a/iop/tcpip/tcpip-netman/src/ps2ip.c b/iop/tcpip/tcpip-netman/src/ps2i
  	if((result = pNetIF->input(pInput, pNetIF)) != ERR_OK)
  		pbuf_free(pInput);
  
-@@ -262,8 +268,1832 @@
+@@ -262,8 +268,1867 @@
  	pbuf_free(packet);
  }
  
@@ -1040,6 +1040,32 @@ diff -ruN a/iop/tcpip/tcpip-netman/src/ps2ip.c b/iop/tcpip/tcpip-netman/src/ps2i
 +static struct smap_rx_fast RecvF;
 +static u32 RecvTick;	/* (lwIP's queued sends flushed every 64 looks, as SmapRxBulkNext() does) */
 +
++/* a frame's ACK of lwIP's data (a WRITE's reply), the frame's data taken here: lwIP given the frame's headers
++   alone, an ACK at seq with nothing in it, through its own input (inline: LWIP_TCPIP_CORE_LOCKING_INPUT; it checks
++   no sums, CHECKSUM_CHECK_*). Not the frame whole and its data taken back from lwIP: some 1 ms a WRITE. hdr: the
++   frame's words 3-13 at least */
++static void RecvAckToLwip(const u32 *hdr, u32 seq)
++{
++	struct pbuf *p = pbuf_alloc(PBUF_RAW, 14 + 20 + 20, PBUF_RAM);
++	u8 *f;
++
++	if (p == NULL)
++		return;	/* (lwIP sends its data again, the client acknowledges it again) */
++	f = (u8 *)p->payload;
++	memcpy(f, NIF.hwaddr, 6);
++	memset(f + 6, 0, 6);
++	memcpy(f + 12, (const u8 *)hdr + 12, 2 + 20 + 20);	/* the Ethertype, IP and TCP headers as they came */
++	f[16] = 0;
++	f[17] = 20 + 20;	/* IP's total length: the headers alone */
++	f[38] = (u8)(seq >> 24);
++	f[39] = (u8)(seq >> 16);
++	f[40] = (u8)(seq >> 8);
++	f[41] = (u8)seq;
++	f[46] = 0x50;		/* the TCP header without options */
++	f[47] = TCP_ACK;
++	ps2ip_input(p, &NIF);
++}
++
 +/* the connection of the bulk receive running, and the sequence number its ACK frame carries (RecvAckPrep()) */
 +static struct tcp_pcb *RecvPcb;
 +static u32 RecvAckSeq;
@@ -1383,7 +1409,7 @@ diff -ruN a/iop/tcpip/tcpip-netman/src/ps2ip.c b/iop/tcpip/tcpip-netman/src/ps2i
 +	for (;;) {
 +		const u8 *f = (const u8 *)hdr, *ip = f + 14, *tcp = ip + 20;
 +		u32 hlen, tot, seq, plen, h, take, k, w;
-+		int n, flags, ack_now = 0, fstate;
++		int n, flags, ack_now = 0, fstate, ack_lwip = 0;
 +
 +		if (TCP_SEQ_GEQ(nxt, end)) {
 +			/* this part of the stream taken: the next (the next PDU's headers, the next WRITE's data), the
@@ -1566,7 +1592,7 @@ diff -ruN a/iop/tcpip/tcpip-netman/src/ps2ip.c b/iop/tcpip/tcpip-netman/src/ps2i
 +				}
 +				tq = BulkClock();
 +				if (wr == 0) {
-+					RecvCopyW(hdr + 3, p - hexp + 12, 36);	/* (the words read: 3-11) */
++					RecvCopyW(hdr + 3, p - hexp + 12, 44);	/* (the words read: 3-13) */
 +					fast = p;
 +				}
 +				RecvCopyW(p - hexp, lent, hexp);
@@ -1619,8 +1645,13 @@ diff -ruN a/iop/tcpip/tcpip-netman/src/ps2ip.c b/iop/tcpip/tcpip-netman/src/ps2i
 +			plen -= nxt - seq;
 +			seq = nxt;
 +		}
-+		/* an ACK of data of ours lwIP keeps (a reply): the frame is lwIP's, its data taken from lwIP after */
-+		if (seq == nxt && (flags & TCP_ACK) && pcb->unacked != NULL && TCP_SEQ_GT(RECV_BE32(hw, 21), pcb->lastack)) {
++		/* an ACK of data of ours lwIP keeps (a reply): with data, the data taken here and lwIP given the ACK alone
++		   after (RecvAckToLwip()); without, the frame is lwIP's */
++		if (seq == nxt && (flags & TCP_ACK) && pcb->unacked != NULL && TCP_SEQ_GT(RECV_BE32(hw, 21), pcb->lastack) &&
++		    plen > 0) {
++			ack_lwip = 1;
++		} else if (seq == nxt && (flags & TCP_ACK) && pcb->unacked != NULL &&
++		           TCP_SEQ_GT(RECV_BE32(hw, 21), pcb->lastack)) {
 +			if (!RecvSync(s, pcb, nxt))
 +				break;
 +			SmapRxDirectPass();
@@ -1728,6 +1759,10 @@ diff -ruN a/iop/tcpip/tcpip-netman/src/ps2ip.c b/iop/tcpip/tcpip-netman/src/ps2i
 +		ps2ip_trace_ev(TR_F_SINK, 0);
 +		nxt += k;
 +		progressed = 1;
++		if (ack_lwip && RecvSync(s, pcb, nxt)) {
++			RecvAckToLwip(hdr, nxt);
++			RecvStats.passed++;
++		}
 +		/* the rest of the frame is the next part of the stream (a WRITE's end in it, the next PDU's headers):
 +		   taken from it as well, part by part */
 +		while (k == take && k < plen && nxt == end && sink->next != NULL && !stopped) {
@@ -2042,11 +2077,11 @@ diff -ruN a/iop/tcpip/tcpip-netman/src/smap_direct.h b/iop/tcpip/tcpip-netman/sr
 +    unsigned int unacked;   /* 32 nonzero: lwIP has data out (an ACK of it past lastack is lwIP's) */
 +    unsigned int lastack;   /* 36 */
 +    unsigned int n;         /* 40 out: the frame's length (0: none) */
-+    unsigned int hdr[16];   /* 44 out: its header words (3-11 when it was read into place) */
++    unsigned int hdr[16];   /* 44 out: its header words (3-13 when it was read into place) */
 +    unsigned int lent[17];  /* 108 the bytes before dst, kept while the headers lie there */
 +};
 +/* the payload's length when the frame was taken (its data in place, the frame freed); 0 none there; -1 read into
-+   place, hdr[3..11] its headers, but it is not that segment (the caller looks at it, the frame current); -2 not
++   place, hdr[3..13] its headers, but it is not that segment (the caller looks at it, the frame current); -2 not
 +   read (the caller takes it its way) */
 +extern int SmapRxBulkFast(struct smap_rx_fast *f);
 +

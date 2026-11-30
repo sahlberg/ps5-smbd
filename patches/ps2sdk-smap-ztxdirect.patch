@@ -180,11 +180,11 @@ diff -ruN a/iop/network/smap/src/include/xfer.h b/iop/network/smap/src/include/x
 +    unsigned int unacked;   /* 32 nonzero: lwIP has data out (an ACK of it past lastack is lwIP's) */
 +    unsigned int lastack;   /* 36 */
 +    unsigned int n;         /* 40 out: the frame's length (0: none) */
-+    unsigned int hdr[16];   /* 44 out: its header words (3-11 when it was read into place) */
++    unsigned int hdr[16];   /* 44 out: its header words (3-13 when it was read into place) */
 +    unsigned int lent[17];  /* 108 the bytes before dst, kept while the headers lie there */
 +};
 +/* the payload's length when the frame was taken (its data in place, the frame freed); 0 none there; -1 read into
-+   place, hdr[3..11] its headers, but it is not that segment (the caller looks at it, the frame current); -2 not
++   place, hdr[3..13] its headers, but it is not that segment (the caller looks at it, the frame current); -2 not
 +   read (the caller takes it its way) */
 +extern int SmapRxFast(struct SmapDriverData *SmapDrivPrivData, struct smap_rx_fast *f);
 +extern void SmapRxPass(struct SmapDriverData *SmapDrivPrivData);
@@ -193,7 +193,7 @@ diff -ruN a/iop/network/smap/src/include/xfer.h b/iop/network/smap/src/include/x
 diff -ruN a/iop/network/smap/src/rxfast.S b/iop/network/smap/src/rxfast.S
 --- a/iop/network/smap/src/rxfast.S
 +++ b/iop/network/smap/src/rxfast.S
-@@ -0,0 +1,341 @@
+@@ -0,0 +1,345 @@
 +/* ps2-smbd: SmapRxFastAsm(), SmapRxFast()'s common case by hand (xfer.c has it in C, and the wrapper that calls
 +   this: interrupts suspended, the DEV9 DMA channel free, no frame current, 54 bytes of headers before the payload:
 +   TCP without options, as lwIP's connections are). A leaf: no stack, no calls.
@@ -202,7 +202,7 @@ diff -ruN a/iop/network/smap/src/rxfast.S b/iop/network/smap/src/rxfast.S
 +   smap_regbase, its Rx BDs, SPD_R_DMA_CTRL as the C driver has them); the DEV9 DMA channel at 0xbf801510.
 +
 +   Returns as SmapRxFast(): the payload's length (taken, the frame freed), 0 none, -1 read into place but not the
-+   connection's next segment (f->hdr[3..11] its headers, the frame current), -2 not read (current), -3 a frame with
++   connection's next segment (f->hdr[3..13] its headers, the frame current), -2 not read (current), -3 a frame with
 +   an error (the C way drops it).
 +
 +   The R3000A: a loaded register is not ready for the next instruction (the load delay), and the instruction after
@@ -489,7 +489,7 @@ diff -ruN a/iop/network/smap/src/rxfast.S b/iop/network/smap/src/rxfast.S
 +	b	.Lrestore
 +	li	$15, -2			# (delay)
 +
-+.Lnotours:	/* read into place, not the connection's next segment: its headers to f->hdr[3..11] */
++.Lnotours:	/* read into place, not the connection's next segment: its headers to f->hdr[3..13] */
 +	lw	$2, 12($14)
 +	lw	$3, 16($14)
 +	lw	$6, 20($14)
@@ -506,8 +506,12 @@ diff -ruN a/iop/network/smap/src/rxfast.S b/iop/network/smap/src/rxfast.S
 +	sw	$6, F_HDR+32($4)
 +	lw	$6, 44($14)
 +	sw	$2, F_HDR+36($4)
++	lw	$2, 48($14)
 +	sw	$3, F_HDR+40($4)
++	lw	$3, 52($14)
 +	sw	$6, F_HDR+44($4)
++	sw	$2, F_HDR+48($4)
++	sw	$3, F_HDR+52($4)
 +	li	$15, -1
 +.Lrestore:
 +	LENT_RESTORE
@@ -1418,7 +1422,7 @@ diff -ruN a/iop/network/smap/src/xfer.c b/iop/network/smap/src/xfer.c
 +    words = rounded >> 2;
 +    for (i = blocks * SMAP_RXWHOLE_WORDS; i < words; i++)
 +        a[i] = SMAP_REG32(SMAP_R_RXFIFO_DATA);
-+    for (i = 3; i < 12; i++)
++    for (i = 3; i < 14; i++)
 +        h[i] = a[i];
 +    for (i = 0; i < hw; i++)
 +        a[i] = f->lent[i];
