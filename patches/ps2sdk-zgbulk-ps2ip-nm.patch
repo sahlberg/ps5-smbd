@@ -165,7 +165,7 @@ diff -ruN a/iop/tcpip/tcpip-netman/src/ps2ip.c b/iop/tcpip/tcpip-netman/src/ps2i
  	if((result = pNetIF->input(pInput, pNetIF)) != ERR_OK)
  		pbuf_free(pInput);
  
-@@ -262,8 +268,1830 @@
+@@ -262,8 +268,1832 @@
  	pbuf_free(packet);
  }
  
@@ -1476,8 +1476,10 @@ diff -ruN a/iop/tcpip/tcpip-netman/src/ps2ip.c b/iop/tcpip/tcpip-netman/src/ps2i
 +			BulkProf(m_pump, tq);
 +			now = RecvTicks();
 +
-+			if (idle == 0)
++			if (idle == 0) {
 +				idle = now | 1;
++				now = idle;	/* (now - idle not -1: every wait below ended at once, half the time) */
++			}
 +			if (hdr_phase && now - idle >= RECV_US(RECV_PDU_WAIT_US)) {
 +				stopped = 1;	/* (no next PDU for now: advance() and the EE go on) */
 +				break;
