@@ -5,7 +5,9 @@
 
 ## How?
 
-From about 0.5 MB/s to about 11.3 MB/s for uploads to the fat PS2's hard drive:
+From about 0.5 MB/s to about 11.3 MB/s for uploads to the fat PS2's hard drive. The longer story, with
+the numbers behind each step: [Fileserver from 500 kB/s to 10 MB/s: lessons learned and crimes
+committed](https://claude.ai/artifact/45eXYhjvob8URne4RUhuiQ).
 
 - **TCP/IP on the IOP:** lwIP runs on the IOP and SMB2 READ/WRITE are handled there. The EE only sees
   control PDUs, so file data never crosses SIF.
