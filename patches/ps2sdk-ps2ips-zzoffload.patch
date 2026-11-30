@@ -50,6 +50,9 @@ WRITE's data comes (wx_grow_ahead(), when the WRITE is taken): its data waits in
 in the receive, the frames not acknowledged came again and overran SMAP's buffer.
 The ring's free buffers are counted as they change (ring_state()): the bulk receive asks for its room with each
 frame, which went through the ring each time.
+The bulk receive goes on across WRITEs (its sink's next(), sink_next()): a WRITE's data done, it is answered, then
+its padding, the next PDU's NetBIOS header and SMB2 headers are taken; a WRITE taken here goes on with its data,
+anything else ends the receive with its headers in st->hdr, where advance() goes on from them.
 Applies after the other ps2sdk-ps2ips-* patches.
 
 diff -ruN a/common/include/ps2ip_rpc.h b/common/include/ps2ip_rpc.h
@@ -251,7 +254,7 @@ diff -ruN a/iop/tcpip/tcpips/Makefile b/iop/tcpip/tcpips/Makefile
 diff -ruN a/iop/tcpip/tcpips/src/bulk_min.h b/iop/tcpip/tcpips/src/bulk_min.h
 --- a/iop/tcpip/tcpips/src/bulk_min.h
 +++ b/iop/tcpip/tcpips/src/bulk_min.h
-@@ -0,0 +1,65 @@
+@@ -0,0 +1,67 @@
 +/* ps2-smbd's bulk path in our ps2ip-nm.irx (exports 58, 59 of its ps2ip table; not in ps2sdk) */
 +#ifndef BULK_MIN_H
 +#define BULK_MIN_H
@@ -296,6 +299,8 @@ diff -ruN a/iop/tcpip/tcpips/src/bulk_min.h b/iop/tcpip/tcpips/src/bulk_min.h
 +	u32 (*headroom)(void *ctx);	/* or NULL: bytes of the buffer before where room() points (lent, put back) */
 +	int (*pump)(void *ctx);		/* or NULL: a bounded step of the sink's own work while no frame waits: 2 did
 +					   something, 1 waits for the hardware, 0 nothing to do, <0 another thread first */
++	int (*next)(void *ctx, u32 *len);	/* or NULL: its length taken, what comes next: 1 data (*len bytes), 2
++						   headers (*len), 0 nothing (the receive ends) */
 +};
 +/* the next len bytes of socket s into sink, past lwIP: 0 all taken, -2 not started (through lwIP for now), -1 failed */
 +extern int ps2ip_bulk_recv(int s, u32 len, const struct bulk_sink *sink);
@@ -443,7 +448,7 @@ diff -ruN a/iop/tcpip/tcpips/src/irx_imports.h b/iop/tcpip/tcpips/src/irx_import
 diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 --- a/iop/tcpip/tcpips/src/offload.c
 +++ b/iop/tcpip/tcpips/src/offload.c
-@@ -0,0 +1,3452 @@
+@@ -0,0 +1,3546 @@
 +/*
 + * ps2-smbd's SMB2 offload (not in ps2sdk). For a socket the EE has enabled, ps2ips reads the TCP stream
 + * itself and splits it into SMB2 PDUs (a 4-byte length, the 64-byte header, the command's fixed part).
@@ -580,6 +585,8 @@ diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 +	int stage_pos, stage_len;
 +	u32 fwd_left;
 +	u32 skip_left;				/* padding after a READ answered here, still to drop */
++	int bphase, bsock;			/* what the bulk receive is taking for this connection (BP_*), the
++						   socket (its sink's calls have only the context) */
 +	/* output: the EE's reply being sent, bytes left of it (0: between replies) */
 +	u8 out_nb[NB_HDR];
 +	int out_nb_have;
@@ -3162,10 +3169,26 @@ diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 +   the frame's payload lines up for SMAP's DMA; 4: any): wr_shift bytes later than where the drive wants it,
 +   moved back by the writer (a frame whose payload does not line up with a buffer already started is copied in
 +   by the bulk receive instead). It does not wait: the window offered never exceeds space(). */
++/* ---- the bulk receive across WRITEs: when a WRITE's data has all come, the receive goes on with what follows it in
++   the stream (sink_next()): its padding, the next PDU's NetBIOS header, its SMB2 headers; a WRITE taken here goes on
++   with its data, anything else stops the receive with its headers in st->hdr, where advance() goes on from. Between
++   two WRITEs the receive stopped, lwIP took the next one's first 14.5 KiB (the client then waiting at the window's
++   edge), the EE came back for them, and they were copied out of lwIP byte by byte: some 7 ms a WRITE. ---- */
++enum { BP_DATA, BP_SKIP, BP_HDR };
++static u8 BulkSkip[64];	/* (padding, dropped) */
++
 +static u8 *sink_room(void *ctx, u32 align, u32 *avail)
 +{
 +	struct off_sock *st = (struct off_sock *)ctx;
 +
++	if (st->bphase == BP_HDR) {
++		*avail = (st->hdr_need ? st->hdr_need : NB_HDR) - st->hdr_have;
++		return st->hdr + st->hdr_have;
++	}
++	if (st->bphase == BP_SKIP) {
++		*avail = MIN(st->skip_left, sizeof(BulkSkip));
++		return BulkSkip;
++	}
 +	if (st->wr_file->fd < 0) {
 +		out_zeroed = -1;
 +		*avail = MIN(st->wr_left, CHUNK - 4);
@@ -3194,6 +3217,8 @@ diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 +{
 +	struct off_sock *st = (struct off_sock *)ctx;
 +
++	if (st->bphase != BP_DATA)
++		return 0;	/* (no frame whole by one DMA here) */
 +	if (st->wr_file->fd < 0)
 +		return NB_HDR + SMB2_HDR + 16;	/* (out_buf's part before the data) */
 +	return st->wr_buf ? st->wr_lead + st->wr_shift + st->wr_fill : 0;
@@ -3203,7 +3228,74 @@ diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 +
 +static void sink_took(void *ctx, u32 n)
 +{
-+	wr_took((struct off_sock *)ctx, n);
++	struct off_sock *st = (struct off_sock *)ctx;
++
++	if (st->bphase == BP_HDR)
++		st->hdr_have += n;
++	else if (st->bphase == BP_SKIP)
++		st->skip_left -= n;
++	else
++		wr_took(st, n);
++}
++
++static int wr_start(int s, struct off_sock *st, struct off_file *f);
++static void wr_answer(int s, struct off_sock *st);
++static struct off_file *write_to_take(int s, struct off_sock *st);
++
++/* what the bulk receive takes next, its part done: 1 a WRITE's data (*len bytes), 2 headers or padding (*len), 0
++   nothing more (the next PDU is advance()'s, its headers in st->hdr) */
++static int sink_next(void *ctx, u32 *len)
++{
++	struct off_sock *st = (struct off_sock *)ctx;
++	int s = st->bsock;
++
++	for (;;) {
++		switch (st->bphase) {
++		case BP_DATA:
++			/* the WRITE's data all here: answered now (write-back; the receive sends what lwIP queued at once),
++			   then its padding, if it has any */
++			wr_answer(s, st);
++			if (st->skip_left > 0) {
++				st->bphase = BP_SKIP;
++				*len = st->skip_left;
++				return 2;
++			}
++			/* fall through */
++		case BP_SKIP:
++			st->bphase = BP_HDR;
++			st->hdr_have = 0;
++			st->hdr_need = 0;
++			*len = NB_HDR;
++			return 2;
++		case BP_HDR:
++			if (!st->hdr_need) {
++				/* the NetBIOS header: the PDU's length, its headers next */
++				st->pdu_total = NB_HDR + ((u32)st->hdr[1] << 16 | (u32)st->hdr[2] << 8 | st->hdr[3]);
++				st->hdr_need = MIN(st->pdu_total, PEEK_MAX);
++				if (st->hdr_need > st->hdr_have) {
++					*len = st->hdr_need - st->hdr_have;
++					return 2;
++				}
++			}
++			ps2ip_trace_ev(TQ_HDR, st->pdu_total >> 10);
++			{
++				struct off_file *wf = write_to_take(s, st);
++
++				if (wf && !st->closed && wr_start(s, st, wf) == 0) {
++					ps2ip_trace_ev(TQ_STARTED, st->wr_left >> 10);
++					st->hdr_have = 0;
++					st->hdr_need = 0;
++					st->bphase = BP_DATA;
++					if (st->wr_left == 0)
++						continue;	/* (all its data came with its headers) */
++					*len = st->wr_left;
++					return 1;
++				}
++			}
++			return 0;
++		}
++		return 0;
++	}
 +}
 +
 +/* the writing's step between frames (the slow jobs too: the receive is the only one working meanwhile) */
@@ -3363,10 +3455,14 @@ diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 +			sink.ctx = st;
 +			sink.headroom = sink_headroom;
 +			sink.pump = st->wr_file->fd >= 0 ? sink_pump : NULL;
++			sink.next = sink_next;
++			st->bphase = BP_DATA;
++			st->bsock = s;
 +			ps2ip_trace_ev(TQ_BULK, st->wr_left >> 10);
 +			r = ps2ip_bulk_recv(s, st->wr_left, &sink);
++			st->bphase = BP_DATA;
 +			if (r == 0) {
-+				taken++;	/* (bytes came, not through lwIP) */
++				taken++;	/* (bytes came, not through lwIP; it may have stopped in the next PDU's headers) */
 +				continue;
 +			}
 +			if (r == -1) {
@@ -3438,6 +3534,8 @@ diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 +			}
 +			goto pass_on;
 +		}
++		if (st->hdr_need && st->hdr_have >= st->hdr_need)
++			goto have_headers;	/* (the bulk receive took them) */
 +		n = recv(s, st->hdr + st->hdr_have, (st->hdr_need ? st->hdr_need : NB_HDR) - st->hdr_have,
 +		         MSG_DONTWAIT);
 +		if (n <= 0) {
@@ -3472,6 +3570,7 @@ diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 +		}
 +		if (!st->hdr_need || st->hdr_have < st->hdr_need)
 +			continue;
++have_headers:
 +		ps2ip_trace_ev(TQ_HDR, st->pdu_total >> 10);
 +		{
 +			struct off_file *wf = write_to_take(s, st);

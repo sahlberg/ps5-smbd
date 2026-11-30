@@ -27,11 +27,12 @@ ps2-smbd's changes to the SMAP driver (built from ps2sdk's source with lwIP on t
 - SmapRxBulkNext(), SmapRxBulkWhole(), SmapRxBulkDone(), SmapTxBulkAck() (exports 18-21): the bulk receive's own,
   trimmed: no lock (SMAP is its own meanwhile), no Tx work with each look for a frame but every 64th (what lwIP
   queued), its ACKs written and sent at once. SmapRxWhole()'s DMA block stays 16 words (32, Sony's, was no faster).
+- SmapBulkFlush() (export 22): what lwIP queued sent at once (a reply the bulk receive had it send).
 
 diff -ruN a/iop/network/smap/src/exports.tab b/iop/network/smap/src/exports.tab
 --- a/iop/network/smap/src/exports.tab
 +++ b/iop/network/smap/src/exports.tab
-@@ -1,3 +1,22 @@
+@@ -1,3 +1,23 @@
 +int SmapTxDirect(void *const *frames, const unsigned short *lengths, int count); /* ps2-smbd (smap.c) */
 +int SmapRxPoll(void);
 +void SmapDirectBegin(void);
@@ -50,11 +51,12 @@ diff -ruN a/iop/network/smap/src/exports.tab b/iop/network/smap/src/exports.tab
 +int SmapRxBulkWhole(void *dst, unsigned int len);
 +void SmapRxBulkDone(void);
 +int SmapTxBulkAck(const void *frame, unsigned int length);
++void SmapBulkFlush(void);
 +
  
  #if defined(BUILDING_SMAP_NETMAN) || defined(BUILDING_SMAP_NETDEV)
  DECLARE_EXPORT_TABLE(smap, 1, 1)
-@@ -5,6 +24,24 @@
+@@ -5,6 +25,25 @@
  	DECLARE_EXPORT(_retonly)
  	DECLARE_EXPORT(_retonly)
  	DECLARE_EXPORT(_retonly)
@@ -76,6 +78,7 @@ diff -ruN a/iop/network/smap/src/exports.tab b/iop/network/smap/src/exports.tab
 +	DECLARE_EXPORT(SmapRxBulkWhole)
 +	DECLARE_EXPORT(SmapRxBulkDone)
 +	DECLARE_EXPORT(SmapTxBulkAck)
++	DECLARE_EXPORT(SmapBulkFlush)
  END_EXPORT_TABLE
  #endif
  
@@ -153,7 +156,7 @@ diff -ruN a/iop/network/smap/src/smap.c b/iop/network/smap/src/smap.c
          SmapDrivPrivData->TxDNVBDIndex++;
          SmapDrivPrivData->NumPacketsInTx--;
      }
-@@ -470,6 +471,352 @@
+@@ -470,6 +471,358 @@
  }
  
  #ifdef SMAP_RX_PACKETS_POLLING_MODE
@@ -439,6 +442,12 @@ diff -ruN a/iop/network/smap/src/smap.c b/iop/network/smap/src/smap.c
 +        SMAP_EMAC3_SET32(SMAP_R_EMAC3_TxMODE0, SMAP_E3_TX_GNP_0);
 +}
 +
++/* (export 22) what lwIP has queued sent now: a reply the bulk receive had it send (a WRITE answered) */
++void SmapBulkFlush(void)
++{
++    SmapBulkTx();
++}
++
 +/* the next frame's length (its headers and data read by SmapRxBulkWhole(), SmapRxDirectHdr()...), 0 none */
 +int SmapRxBulkNext(void)
 +{
@@ -506,7 +515,7 @@ diff -ruN a/iop/network/smap/src/smap.c b/iop/network/smap/src/smap.c
  static unsigned int RxIntrPollingTimerCB(struct SmapDriverData *SmapDrivPrivData)
  {
      iSetEventFlag(SmapDrivPrivData->Dev9IntrEventFlag, SMAP_EVENT_INTR);
-@@ -557,7 +904,14 @@
+@@ -557,7 +910,14 @@
                      }
                      if (IntrReg & SMAP_INTR_RXEND) {
                          SMAP_REG16(SMAP_R_INTR_CLR) = SMAP_INTR_RXEND;
@@ -522,7 +531,7 @@ diff -ruN a/iop/network/smap/src/smap.c b/iop/network/smap/src/smap.c
                      }
                      if (IntrReg & SMAP_INTR_RXDNV) {
                          SMAP_REG16(SMAP_R_INTR_CLR) = SMAP_INTR_RXDNV;
-@@ -568,18 +922,42 @@
+@@ -568,18 +928,42 @@
                      }
                      if (IntrReg & SMAP_INTR_TXDNV) {
                          SMAP_REG16(SMAP_R_INTR_CLR) = SMAP_INTR_TXDNV;
@@ -571,7 +580,7 @@ diff -ruN a/iop/network/smap/src/smap.c b/iop/network/smap/src/smap.c
  #ifdef SMAP_RX_PACKETS_POLLING_MODE
              SpdIntrEnable(SMAP_INTR_EMAC3 | SMAP_INTR_RXDNV);
  
-@@ -600,11 +978,7 @@
+@@ -600,11 +984,7 @@
              SpdIntrEnable(DEV9_SMAP_INTR_MASK2);
  #endif
  
@@ -584,7 +593,7 @@ diff -ruN a/iop/network/smap/src/smap.c b/iop/network/smap/src/smap.c
  
              // Do the link check, only if there has not been any incoming traffic in a while.
              if (PacketCount) {
-@@ -1627,7 +2001,7 @@
+@@ -1627,7 +2007,7 @@
  
      SMAP_EMAC3_SET32(SMAP_R_EMAC3_INTER_FRAME_GAP, 4);
      // Tx threshold, (12+1)*64=832.

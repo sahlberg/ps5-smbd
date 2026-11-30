@@ -45,6 +45,12 @@ The window's edge past a WRITE's data (the bulk receive's last ACK, and lwIP's a
 is 2 bytes short of lwIP's window: the client sends the next WRITE up to there with a segment of a length 2 mod 4,
 and its frames then hold the data so that the file's sectors start on word boundaries where the frame's DMA puts
 them. ps2ips' buffers then need no moving into line by the EE.
+The bulk receive goes on across WRITEs when its sink has next(): what follows a WRITE's data (the next PDU's headers,
+the next WRITE's data) is taken too, part by part, inside a frame as well; lwIP's state is synced and what it queued
+(the WRITE's reply) sent at once (SMAP's SmapBulkFlush()). Near a WRITE's end the window reaches RECV_PEEK_SEGS full
+segments and 118 bytes past it (the next PDU's headers and 2 bytes of a WRITE's data) and is held there till the
+client has sent up to it (5 ms at most): it cuts its segments there, and the next WRITE's data lies lined up for the
+drive. The window's cap is exact, not rounded down to a segment.
 
 diff -ruN a/iop/tcpip/tcpip/Makefile b/iop/tcpip/tcpip/Makefile
 --- a/iop/tcpip/tcpip/Makefile
@@ -81,7 +87,7 @@ diff -ruN a/iop/tcpip/tcpip-netman/src/exports.tab b/iop/tcpip/tcpip-netman/src/
 diff -ruN a/iop/tcpip/tcpip-netman/src/imports.lst b/iop/tcpip/tcpip-netman/src/imports.lst
 --- a/iop/tcpip/tcpip-netman/src/imports.lst
 +++ b/iop/tcpip/tcpip-netman/src/imports.lst
-@@ -74,3 +74,31 @@
+@@ -74,3 +74,32 @@
  stdio_IMPORTS_start
  I_printf
  stdio_IMPORTS_end
@@ -112,6 +118,7 @@ diff -ruN a/iop/tcpip/tcpip-netman/src/imports.lst b/iop/tcpip/tcpip-netman/src/
 +I_SmapRxBulkWhole
 +I_SmapRxBulkDone
 +I_SmapTxBulkAck
++I_SmapBulkFlush
 +smap_IMPORTS_end
 diff -ruN a/iop/tcpip/tcpip-netman/src/irx_imports.h b/iop/tcpip/tcpip-netman/src/irx_imports.h
 --- a/iop/tcpip/tcpip-netman/src/irx_imports.h
@@ -152,7 +159,7 @@ diff -ruN a/iop/tcpip/tcpip-netman/src/ps2ip.c b/iop/tcpip/tcpip-netman/src/ps2i
  	if((result = pNetIF->input(pInput, pNetIF)) != ERR_OK)
  		pbuf_free(pInput);
  
-@@ -262,8 +268,1516 @@
+@@ -262,8 +268,1664 @@
  	pbuf_free(packet);
  }
  
@@ -897,7 +904,32 @@ diff -ruN a/iop/tcpip/tcpip-netman/src/ps2ip.c b/iop/tcpip/tcpip-netman/src/ps2i
 +							   frame waits (the drive written): 2 did something, 1 waits for
 +							   the hardware (called again), 0 nothing to do, <0 another thread
 +							   has to run first (the receive sleeps) */
++	int (*next)(void *ctx, u32 *len);		/* or NULL: the length asked for taken, what comes next in the
++							   stream: 1 data (*len bytes), 2 headers or padding (*len), 0
++							   nothing (the receive ends, lwIP has the rest). The receive goes on
++							   across WRITEs */
 +};
++
++/* waiting for the next PDU's headers (sink->next()), nothing came for this long: the receive ends (the RPC thread
++   back to the EE, and to the other connections) */
++#define RECV_PDU_WAIT_US	10000
++/* going on across WRITEs, the window near a WRITE's end reaches only this far past it: the next PDU's NetBIOS length,
++   its SMB2 header, a WRITE's request and 2 bytes of its data. The client stops there (all before acknowledged, so a
++   short segment goes out even with Nagle), and cuts its segments from there on: the next WRITE's data then lies so
++   that the file's sectors start on word boundaries where each frame's DMA puts them, every WRITE. The headers
++   looked at (a WRITE taken here: the window opened at once; anything else: lwIP's), a round trip a WRITE.
++   One full segment more than that (the client's, mss): Linux sends no burst that does not start with a full
++   segment, a short one only as a burst's last (cut at the window's edge); offered RECV_PEEK alone, it waited for
++   its persist timer (some 200 ms a WRITE). 1448 (with timestamps) is a multiple of 4: the cut lands the same. */
++#define RECV_PEEK		(4 + 64 + 48 + 2)
++#ifndef RECV_PEEK_SEGS
++#define RECV_PEEK_SEGS		8	/* full segments before the cut (their data copied in by hand) */
++#endif
++#define RECV_TAIL(sink, mss)	((sink)->next != NULL ? RECV_PEEK + RECV_PEEK_SEGS * (mss) : TCP_WND - RECV_WND_SKEW)
++/* taking the next PDU's headers and nothing came for this long (a client that will not send the short segment
++   anyway): the window opened (the cut given up for this WRITE). Linux defers a burst's short last segment while
++   its window is short, up to two ticks of its timer (2 ms at HZ=1000, 8 at 250) */
++#define RECV_PEEK_WAIT_US	5000
 +
 +/* the window's edge past a WRITE's data 2 bytes short of lwIP's window (here and when lwIP takes over again,
 +   RecvSync()): the client, sending the next WRITE, stops there with a segment of a length 2 mod 4 (118 bytes
@@ -1135,17 +1167,64 @@ diff -ruN a/iop/tcpip/tcpip-netman/src/ps2ip.c b/iop/tcpip/tcpip-netman/src/ps2i
 +   not yet their data (a buffer's worth of the file, 15768 bytes on, turned up where it did not belong) */
 +#define RECV_WND_MAX	(10 * 1460)
 +
-+static u32 RecvWindow(const struct bulk_sink *sink, u32 nxt, u32 end)
++static u32 RecvWindow(const struct bulk_sink *sink, u32 nxt, u32 end, u32 mss)
 +{
-+	u32 w = sink->space(sink->ctx), cap = end - nxt + TCP_WND - RECV_WND_SKEW;
++	u32 w = sink->space(sink->ctx), cap = end - nxt + RECV_TAIL(sink, mss);
 +
-+	if (w > cap)
-+		w = cap;
 +	if (w > RECV_WND_MAX)
 +		w = RECV_WND_MAX;
 +	if (w > 0xffff)
 +		w = 0xffff;
-+	return w - w % 1460;
++	w -= w % 1460;
++	/* the cap exact, not rounded down: near a WRITE's end its data and the next PDU's headers (RECV_PEEK) are
++	   less than a segment, and a window rounded to 0 there left the client waiting */
++	return w > cap ? cap : w;
++}
++
++/* taking headers: the window up to the edge RECV_PEEK past the last WRITE's data, no further */
++static inline u32 RecvPeekWin(u32 peek_edge, u32 nxt)
++{
++	return TCP_SEQ_GT(peek_edge, nxt) ? peek_edge - nxt : 0;
++}
++
++/* len bytes of the frame at hand from its byte off into the sink, by DMA where they line up, else by way of the
++   bounce buffer: those taken */
++static u32 RecvTake(const struct bulk_sink *sink, u32 off, u32 len)
++{
++	u32 k = 0;
++
++	while (k < len) {
++		u32 avail = 0, c;
++		u8 *p = sink->room(sink->ctx, (off + k) & 3, &avail);
++
++		if (p == NULL || avail == 0)
++			break;
++		c = LWIP_MIN(avail, len - k);
++		if (((u32)p & 3) == ((off + k) & 3)) {
++			SmapRxDirectRead(off + k, p, c);
++		} else {
++			SmapRxDirectRead(off + k, RecvBounce + ((off + k) & 3), c);
++			RecvCopy(p, RecvBounce + ((off + k) & 3), c);
++			RecvStats.bounced++;
++		}
++		sink->took(sink->ctx, c);
++		k += c;
++	}
++	return k;
++}
++
++/* a part of the stream taken up to nxt: the sink's next (sink->next()), lwIP's state where it ends first, for the
++   reply the sink may send through it (a WRITE answered), which goes out at once. Its kind (1 data, 2 headers, 0
++   none, -1 the connection gone) */
++static int RecvNextPart(int s, struct tcp_pcb *pcb, const struct bulk_sink *sink, u32 nxt, u32 *len)
++{
++	int kind;
++
++	if (!RecvSync(s, pcb, nxt))
++		return -1;
++	kind = sink->next(sink->ctx, len);
++	SmapBulkFlush();
++	return kind;
 +}
 +
 +/* exported: the next len bytes of lwIP socket s into sink: what lwIP holds of them first, then past it. 0 when
@@ -1165,6 +1244,10 @@ diff -ruN a/iop/tcpip/tcpip-netman/src/ps2ip.c b/iop/tcpip/tcpip-netman/src/ps2i
 +	u32 rip0, rip1, lip0, lip1, rport_n, lport_n;	/* as the frame's halfwords hold them */
 +	const u16_alias *hw = (const u16_alias *)(const void *)hdr;
 +	int result = -1, pass = 0, spins = 0, progressed = 0;
++	int hdr_phase = 0, stopped = 0;	/* taking the next PDU's headers (the window held); ended there (not failed) */
++	u32 peek_edge = 0;		/* the edge RECV_TAIL past the last WRITE's data */
++	int peek_hold = 0;		/* the window held there till the client has sent up to it (its cut) */
++	u32 mss = 1448;			/* the client's segments' payload, the largest seen */
 +
 +	BulkTimerInit();
 +	ps2ip_trace_ev(TR_ENTER, len >> 10);
@@ -1218,14 +1301,44 @@ diff -ruN a/iop/tcpip/tcpip-netman/src/ps2ip.c b/iop/tcpip/tcpip-netman/src/ps2i
 +	/* the window opened at once */
 +	RecvPcb = pcb;
 +	RecvAckPrep(seq_out);
-+	edge = nxt + RecvWindow(sink, nxt, end);
++	edge = nxt + RecvWindow(sink, nxt, end, mss);
 +	RecvAck(nxt, edge - nxt);
 +	last_progress = BulkNowUs();
 +
-+	while (TCP_SEQ_LT(nxt, end)) {
++	for (;;) {
 +		const u8 *f = (const u8 *)hdr, *ip = f + 14, *tcp = ip + 20;
 +		u32 hlen, tot, seq, plen, h, take, k, w;
 +		int n, flags, ack_now = 0;
++
++		if (TCP_SEQ_GEQ(nxt, end)) {
++			/* this part of the stream taken: the next (the next PDU's headers, the next WRITE's data), the
++			   receive going on across WRITEs; what of it lwIP has taken from it first */
++			u32 nlen = 0;
++			int kind;
++
++			if (sink->next == NULL)
++				break;
++			if ((kind = RecvNextPart(s, pcb, sink, nxt, &nlen)) <= 0) {
++				stopped = kind == 0;
++				break;
++			}
++			hdr_phase = kind == 2;
++			end = nxt + nlen;
++			if (RecvDrain(s, sink, &nxt, end) < 0) {
++				why = 6;
++				break;
++			}
++			if (!hdr_phase && !peek_hold) {
++				/* a WRITE taken here: its data's window open at once (the client waits at the edge) */
++				w = RecvWindow(sink, nxt, end, mss);
++				if (TCP_SEQ_GT(nxt + w, edge))
++					edge = nxt + w;
++				RecvAck(nxt, edge - nxt);
++			}
++			idle = 0;
++			progressed = 1;
++			continue;
++		}
 +
 +		u32 tl = BulkClock(), tq;
 +
@@ -1243,7 +1356,13 @@ diff -ruN a/iop/tcpip/tcpip-netman/src/ps2ip.c b/iop/tcpip/tcpip-netman/src/ps2i
 +
 +			if (idle == 0)
 +				idle = now | 1;
-+			w = RecvWindow(sink, nxt, end);
++			if (hdr_phase && now - idle >= RECV_US(RECV_PDU_WAIT_US)) {
++				stopped = 1;	/* (no next PDU for now: advance() and the EE go on) */
++				break;
++			}
++			if (peek_hold && now - idle >= RECV_US(RECV_PEEK_WAIT_US))
++				peek_hold = 0;	/* (it will not cut there: the window opened below) */
++			w = peek_hold ? RecvPeekWin(peek_edge, nxt) : RecvWindow(sink, nxt, end, mss);	/* (headers: the window held) */
 +			if (TCP_SEQ_GT(nxt + w, edge) && (edge - nxt < 4 * 1460 || nxt + w - edge >= 8 * 1460)) {
 +				edge = nxt + w;
 +				RecvAck(nxt, w);
@@ -1287,7 +1406,8 @@ diff -ruN a/iop/tcpip/tcpip-netman/src/ps2ip.c b/iop/tcpip/tcpip-netman/src/ps2i
 +		   headers read by PIO took some 23 us, its data's tail some 8 more (of 123 a frame on the line). The
 +		   data lies at 2 mod 4 in the frame and goes to 2 mod 4: the frame's start lines up for the DMA. */
 +		fast = NULL;
-+		if (sink->headroom != NULL && (u32)n > hexp && (u32)n <= 1514 && end - nxt >= (u32)n - hexp) {
++		if (sink->headroom != NULL && !hdr_phase && (u32)n > hexp && (u32)n <= 1514 &&
++		    end - nxt >= (u32)n - hexp) {
 +			u32 avail = 0;
 +			u8 *p = sink->room(sink->ctx, hexp & 3, &avail);
 +
@@ -1331,6 +1451,8 @@ diff -ruN a/iop/tcpip/tcpip-netman/src/ps2ip.c b/iop/tcpip/tcpip-netman/src/ps2i
 +		}
 +		plen = tot - 20 - hlen;
 +		h = 14 + 20 + hlen;
++		if (plen > mss && plen <= 1460)
++			mss = plen;
 +		if (plen > 0 && h <= sizeof(lent))
 +			hexp = h;	/* (the next frame's headers lent room for that long) */
 +		if (plen > 0 && TCP_SEQ_GT(seq + plen, high))
@@ -1360,7 +1482,7 @@ diff -ruN a/iop/tcpip/tcpip-netman/src/ps2ip.c b/iop/tcpip/tcpip-netman/src/ps2i
 +			SmapRxBulkDone();
 +			if (plen > 0 || seq != nxt) {
 +				RecvStats.drops += plen > 0;
-+				w = RecvWindow(sink, nxt, end);
++				w = peek_hold ? RecvPeekWin(peek_edge, nxt) : RecvWindow(sink, nxt, end, mss);
 +				if (TCP_SEQ_GT(nxt + w, edge))
 +					edge = nxt + w;
 +				RecvAck(nxt, edge - nxt);
@@ -1442,6 +1564,32 @@ diff -ruN a/iop/tcpip/tcpip-netman/src/ps2ip.c b/iop/tcpip/tcpip-netman/src/ps2i
 +		ps2ip_trace_ev(TR_F_SINK, 0);
 +		nxt += k;
 +		progressed = 1;
++		/* the rest of the frame is the next part of the stream (a WRITE's end in it, the next PDU's headers):
++		   taken from it as well, part by part */
++		while (k == take && k < plen && nxt == end && sink->next != NULL && !stopped) {
++			u32 nlen = 0, t2;
++			int kind;
++
++			if (!hdr_phase) {
++				peek_edge = nxt + RECV_PEEK + RECV_PEEK_SEGS * mss;	/* (a WRITE's data ends in this frame) */
++				peek_hold = 1;
++				ack_now = 1;
++			}
++			kind = RecvNextPart(s, pcb, sink, nxt, &nlen);
++
++			if (kind <= 0) {
++				stopped = kind == 0;	/* (the rest of the frame lwIP's) */
++				if (kind < 0)
++					why = 6;
++				break;
++			}
++			hdr_phase = kind == 2;
++			end = nxt + nlen;
++			t2 = RecvTake(sink, h + k, LWIP_MIN(plen - k, end - nxt));
++			nxt += t2;
++			k += t2;
++			take = k;
++		}
 +		if (k < take) {
 +			SmapRxBulkDone();
 +			RecvStats.drops++;
@@ -1461,21 +1609,28 @@ diff -ruN a/iop/tcpip/tcpip-netman/src/ps2ip.c b/iop/tcpip/tcpip-netman/src/ps2i
 +		   its retransmission timer (doubling) before sending the next */
 +		if (TCP_SEQ_LT(nxt, high))
 +			ack_now = 1;
-+		w = RecvWindow(sink, nxt, end);
-+		if (nxt == end)
-+			w = TCP_WND - RECV_WND_SKEW;	/* (what follows is lwIP's: its window, its edge skewed) */
++		if (peek_hold && TCP_SEQ_GEQ(nxt, peek_edge)) {
++			peek_hold = 0;	/* the client cut its segments at the edge: the window open, at once */
++			ack_now = 1;
++		}
++		w = peek_hold ? RecvPeekWin(peek_edge, nxt) : RecvWindow(sink, nxt, end, mss);
++		if (nxt == end && !hdr_phase) {
++			w = RECV_TAIL(sink, mss);	/* a WRITE's data all here: the next PDU's headers, or lwIP's window skewed */
++			peek_edge = nxt + w;
++			peek_hold = sink->next != NULL;
++		}
 +		if (segs == 2 || segs == 4 || segs == 8 || segs == 16 || segs == 32 ||
-+		    (segs > 32 && segs % RECV_ACK_EVERY == 0) || nxt == end || ack_now ||
++		    (segs > 32 && segs % RECV_ACK_EVERY == 0) || (nxt == end && !hdr_phase) || ack_now ||
 +		    (edge - nxt < 4 * 1460 && TCP_SEQ_GT(nxt + w, edge + 4 * 1460))) {
 +			if (TCP_SEQ_GT(nxt + w, edge))
 +				edge = nxt + w;
 +			RecvAck(nxt, edge - nxt);
 +			ps2ip_trace_ev(TR_ACK_END, 0);
 +		}
-+		if (pass)
++		if (pass || stopped || why == 6)
 +			break;
 +	}
-+	if (TCP_SEQ_GEQ(nxt, end))
++	if (TCP_SEQ_GEQ(nxt, end) || stopped)
 +		result = 0;
 +	ps2ip_trace_ev(TR_END, (u32)(result & 0xff));
 +	if (result < 0) {
@@ -1672,7 +1827,7 @@ diff -ruN a/iop/tcpip/tcpip-netman/src/ps2ip.c b/iop/tcpip/tcpip-netman/src/ps2i
 diff -ruN a/iop/tcpip/tcpip-netman/src/smap_direct.h b/iop/tcpip/tcpip-netman/src/smap_direct.h
 --- a/iop/tcpip/tcpip-netman/src/smap_direct.h
 +++ b/iop/tcpip/tcpip-netman/src/smap_direct.h
-@@ -0,0 +1,50 @@
+@@ -0,0 +1,52 @@
 +/* ps2-smbd's direct transmit and receive in our smap.irx (exports 4-11 of its smap table;
 +   patches/ps2sdk-smap-ztxdirect.patch) */
 +#ifndef SMAP_DIRECT_H
@@ -1700,6 +1855,7 @@ diff -ruN a/iop/tcpip/tcpip-netman/src/smap_direct.h b/iop/tcpip/tcpip-netman/sr
 +extern int SmapRxBulkWhole(void *dst, unsigned int len);
 +extern void SmapRxBulkDone(void);
 +extern int SmapTxBulkAck(const void *frame, unsigned int length);
++extern void SmapBulkFlush(void);
 +
 +#define smap_IMPORTS_start DECLARE_IMPORT_TABLE(smap, 1, 1)
 +#define smap_IMPORTS_end END_IMPORT_TABLE
@@ -1721,5 +1877,6 @@ diff -ruN a/iop/tcpip/tcpip-netman/src/smap_direct.h b/iop/tcpip/tcpip-netman/sr
 +#define I_SmapRxBulkWhole DECLARE_IMPORT(19, SmapRxBulkWhole)
 +#define I_SmapRxBulkDone DECLARE_IMPORT(20, SmapRxBulkDone)
 +#define I_SmapTxBulkAck DECLARE_IMPORT(21, SmapTxBulkAck)
++#define I_SmapBulkFlush DECLARE_IMPORT(22, SmapBulkFlush)
 +
 +#endif
