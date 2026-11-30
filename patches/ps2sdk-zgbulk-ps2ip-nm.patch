@@ -54,7 +54,7 @@ drive. The window's cap is exact, not rounded down to a segment.
 The bulk receive checks a frame's headers by six masked words against the connection's, and keeps the sink's
 buffer where it goes on cached: frames DMA'd there one after the other, told to the sink in one go (its room and
 headroom asked once a buffer, not with each frame).
-
+A frame's headers are copied out of the data buffer by the nine words the receive reads, not sixteen.
 diff -ruN a/iop/tcpip/tcpip/Makefile b/iop/tcpip/tcpip/Makefile
 --- a/iop/tcpip/tcpip/Makefile
 +++ b/iop/tcpip/tcpip/Makefile
@@ -162,7 +162,7 @@ diff -ruN a/iop/tcpip/tcpip-netman/src/ps2ip.c b/iop/tcpip/tcpip-netman/src/ps2i
  	if((result = pNetIF->input(pInput, pNetIF)) != ERR_OK)
  		pbuf_free(pInput);
  
-@@ -262,8 +268,1724 @@
+@@ -262,8 +268,1767 @@
  	pbuf_free(packet);
  }
  
@@ -268,6 +268,10 @@ diff -ruN a/iop/tcpip/tcpip-netman/src/ps2ip.c b/iop/tcpip/tcpip-netman/src/ps2i
 +	   sink's room and the window, freeing frames, ACKs, sleeping with nothing there; the loop whole; frames, looks */
 +	u32 r_next, r_read, r_sink, r_done, r_ack, r_idle, r_loop, r_frames, r_looks;
 +	u32 r_whole;	/* frames taken with one DMA, headers and data */
++	/* (BULK_PROF) finding a frame, a look with none; the frame's one DMA, full frames and small (and how many); its
++	   headers checked; the sink's pump; the window and the ACK decided */
++	u32 m_next, m_look, m_wbig, m_nbig, m_wsmall, m_nsmall, m_check, m_pump, m_win, m_spare;
++	u32 m_save, m_hdrback, m_room;	/* (BULK_PROF) lent saved; headers out and lent back; the sink's room cache */
 +} BulkStats;
 +
 +/* a hardware timer at the IOP's clock, read in one register access (GetSystemTime() takes some 20 us): shared
@@ -1390,14 +1394,24 @@ diff -ruN a/iop/tcpip/tcpip-netman/src/ps2ip.c b/iop/tcpip/tcpip-netman/src/ps2i
 +		if (r_last != 0)
 +			BulkStats.r_loop += (tl - r_last) >> 4;
 +		r_last = tl;
++		tq = BulkClock();
 +		n = SmapRxBulkNext();	/* (its headers below: with its data in one DMA, or by themselves) */
++		if (n > 0)
++			BulkProf(m_next, tq);
++		else
++			BulkProf(m_look, tq);
 +		BulkStats.r_looks++;
 +		if (n <= 0) {
 +			/* nothing now: the sink's step (the drive), and room freed meanwhile reopens a window that had
 +			   closed, or nearly. The receive spins (the CPU is its: the drive is written from here), and
 +			   sleeps only when the sink needs another thread or nothing at all came for RECV_SPIN_US */
-+			int pr = RecvPump(sink);
-+			u32 now = RecvTicks();
++			int pr;
++			u32 now;
++
++			tq = BulkClock();
++			pr = RecvPump(sink);
++			BulkProf(m_pump, tq);
++			now = RecvTicks();
 +
 +			if (idle == 0)
 +				idle = now | 1;
@@ -1456,6 +1470,7 @@ diff -ruN a/iop/tcpip/tcpip-netman/src/ps2ip.c b/iop/tcpip/tcpip-netman/src/ps2i
 +			u32 avail, head;
 +			u8 *p;
 +
++			tq = BulkClock();
 +			if (RecvBuf.p == NULL || RecvBuf.avail < (u32)n - hexp) {
 +				RecvTell();
 +				RecvBuf.avail = 0;
@@ -1465,13 +1480,30 @@ diff -ruN a/iop/tcpip/tcpip-netman/src/ps2ip.c b/iop/tcpip/tcpip-netman/src/ps2i
 +			p = RecvBuf.p;
 +			avail = RecvBuf.avail;
 +			head = RecvBuf.head;
++			BulkProf(m_room, tq);
 +			if (p != NULL && avail >= (u32)n - hexp && ((u32)(p - hexp) & 3) == 0 && head >= hexp) {
++				int wr;
++
++				tq = BulkClock();
 +				RecvCopyW(lent, p - hexp, hexp);
-+				if (SmapRxBulkWhole(p - hexp, (u32)n) == 0) {
-+					RecvCopyW(hdr, p - hexp, 64);
++				BulkProf(m_save, tq);
++				tq = BulkClock();
++				wr = SmapRxBulkWhole(p - hexp, (u32)n);
++				if (n >= 1000) {
++					BulkProf(m_wbig, tq);
++					BulkStats.m_nbig++;
++				} else {
++					BulkProf(m_wsmall, tq);
++					BulkStats.m_nsmall++;
++					BulkStats.m_spare += (u32)n;
++				}
++				tq = BulkClock();
++				if (wr == 0) {
++					RecvCopyW(hdr + 3, p - hexp + 12, 36);	/* (the words read: 3-11) */
 +					fast = p;
 +				}
 +				RecvCopyW(p - hexp, lent, hexp);
++				BulkProf(m_hdrback, tq);
 +			}
 +		}
 +		ps2ip_trace_ev(TR_F_DMA, fast != NULL);
@@ -1482,12 +1514,15 @@ diff -ruN a/iop/tcpip/tcpip-netman/src/ps2ip.c b/iop/tcpip/tcpip-netman/src/ps2i
 +		/* (hw[6] the Ethertype, hw[10] the fragment field, hw[13..16] the addresses, hw[17..18] the ports) */
 +		/* by the headers' words against the connection's (RecvTmpl): the Ethertype and IP version, the fragment
 +		   field and protocol, the addresses, the ports; not the TOS, TTL or checksum */
++		tq = BulkClock();
 +		if (n < 14 + 20 + 20 || (hdr[3] & 0x00ffffff) != 0x00450008 || (hdr[5] & 0xff00ff3f) != 0x06000000 ||
 +		    (hdr[6] & 0xffff0000) != tmpl6 || hdr[7] != tmpl7 || hdr[8] != tmpl8 || (hdr[9] & 0xffff) != tmpl9) {
++			BulkProf(m_check, tq);
 +			SmapRxDirectPass();
 +			RecvStats.passed++;
 +			continue;
 +		}
++		BulkProf(m_check, tq);
 +		flags = tcp[13];
 +		tot = RecvSwap16(hw[8]);
 +		seq = RECV_BE32(hw, 19);
@@ -1671,6 +1706,7 @@ diff -ruN a/iop/tcpip/tcpip-netman/src/ps2ip.c b/iop/tcpip/tcpip-netman/src/ps2i
 +		   its retransmission timer (doubling) before sending the next */
 +		if (TCP_SEQ_LT(nxt, high))
 +			ack_now = 1;
++		tq = BulkClock();
 +		if (peek_hold && TCP_SEQ_GEQ(nxt, peek_edge)) {
 +			peek_hold = 0;	/* the client cut its segments at the edge: the window open, at once */
 +			ack_now = 1;
@@ -1686,9 +1722,12 @@ diff -ruN a/iop/tcpip/tcpip-netman/src/ps2ip.c b/iop/tcpip/tcpip-netman/src/ps2i
 +		    (edge - nxt < 4 * 1460 && TCP_SEQ_GT(nxt + w, edge + 4 * 1460))) {
 +			if (TCP_SEQ_GT(nxt + w, edge))
 +				edge = nxt + w;
++			BulkProf(m_win, tq);
 +			RecvAck(nxt, edge - nxt);
 +			ps2ip_trace_ev(TR_ACK_END, 0);
++			tq = BulkClock();
 +		}
++		BulkProf(m_win, tq);
 +		if (pass || stopped || why == 6)
 +			break;
 +	}
@@ -1877,6 +1916,10 @@ diff -ruN a/iop/tcpip/tcpip-netman/src/ps2ip.c b/iop/tcpip/tcpip-netman/src/ps2i
 +	out[42] = RecvStats.overrun;
 +	out[43] = SmapRxProbe(&out[44]);
 +	memcpy(out + 45, &BulkStats.r_next, 10 * sizeof(u32));
++	memcpy(out + 55, &BulkStats.m_next, 10 * sizeof(u32));
++	memcpy(out + 65, &BulkStats.m_save, 3 * sizeof(u32));
++	if (SmapProfTimes != NULL)
++		memcpy(out + 68, &SmapProfTimes[8], 4 * sizeof(u32));
 +	UNLOCK_TCPIP_CORE();
 +}
 +

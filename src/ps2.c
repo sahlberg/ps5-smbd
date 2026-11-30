@@ -1982,7 +1982,7 @@ static void trace_dump(int s)
 void ps2_offload_unregister(int sock, const uint8_t file_id[16])
 {
 	uint8_t arg[16];
-	uint32_t st[28] = { 0 }, b[55] = { 0 }; /* ps2ips' offload_stats; ps2ip-nm's bulk counters, the SMAP driver's timing */
+	uint32_t st[28] = { 0 }, b[72] = { 0 }; /* ps2ips' offload_stats; ps2ip-nm's bulk counters, the SMAP driver's timing */
 	int s = ps2sdk_get_iop_fd(sock);
 
 	if (sums_open_files > 0)
@@ -2038,6 +2038,18 @@ void ps2_offload_unregister(int sock, const uint8_t file_id[16])
 		         "2 mod 4: %s (read %08lx)",
 		         (unsigned long)b[42], b[43] == 1 ? "taken (a payload can go lined up)" : b[43] == 2 ? "by words only" :
 		                               b[43] == 3 ? "neither" : "not tried", (unsigned long)b[44]);
+	if (smbd_trace && b[52] != 0 && (b[57] != 0 || b[59] != 0))
+		smbd_log("bulk receive parts (16-cycle units, counts): next %lu look %lu big DMA %lu/%lu small DMA %lu/%lu check %lu "
+		         "pump %lu window %lu; frames %lu, looks %lu, sink %lu, read %lu, done %lu, ack %lu, loop %lu",
+		         (unsigned long)b[55], (unsigned long)b[56], (unsigned long)b[57], (unsigned long)b[58],
+		         (unsigned long)b[59], (unsigned long)b[60], (unsigned long)b[61], (unsigned long)b[62],
+		         (unsigned long)b[63], (unsigned long)b[52], (unsigned long)b[53], (unsigned long)b[47],
+		         (unsigned long)b[46], (unsigned long)b[48], (unsigned long)b[49], (unsigned long)b[51]);
+	if (smbd_trace && b[52] != 0 && b[57] != 0)
+		smbd_log("bulk receive parts 2: small frames' bytes %lu; lent saved %lu, headers out and lent back %lu, room %lu; "
+		         "whole DMA: before %lu, SpdDmaTransfer %lu, PIO tail %lu, stopped %lu",
+		         (unsigned long)b[64], (unsigned long)b[65], (unsigned long)b[66], (unsigned long)b[67],
+		         (unsigned long)b[68], (unsigned long)b[69], (unsigned long)b[70], (unsigned long)b[71]);
 	if (smbd_trace && b[52] != 0 && b[51] != 0)
 		smbd_log("bulk receive time, ms: frames' headers %lu, their data %lu, the sink and window %lu, freeing them %lu, "
 		         "ACKs %lu, sleeping with nothing there %lu; the loop whole %lu; %lu frames in %lu looks, %lu in one DMA",
