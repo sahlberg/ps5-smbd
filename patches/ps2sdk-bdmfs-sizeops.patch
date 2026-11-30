@@ -15,6 +15,8 @@ The file's position stays where it was.
   drive till then. Growing by f_lseek() wrote a bitmap sector for each cluster, some 165 ms for 8 MiB.
   FatFs (common/external_deps/fatfs, fetched by its sha256) gets ff_resv_add(), ff_resv_del(), ff_find_run(),
   ff_attach() for that, and find_bitmap() passes over the reserved clusters.
+- devctl 0x0110 GETFREE on the device (ata0:, usb0:): the volume's clusters, those free and their size (u64 each),
+  for the free space a client is told (it was 0, and Windows' Explorer refuses a copy it thinks will not fit).
 
 diff -ruN a/common/external_deps/fatfs/source/ff.c b/common/external_deps/fatfs/source/ff.c
 --- a/common/external_deps/fatfs/source/ff.c
@@ -238,7 +240,7 @@ diff -ruN a/iop/fs/bdmfs_fatfs/src/fs_driver.c b/iop/fs/bdmfs_fatfs/src/fs_drive
      do {
          DWORD iClusterNext = get_fat(&file->obj, iClusterCurrent);
          if (iClusterNext != (iClusterCurrent + 1)) {
-@@ -734,6 +740,237 @@
+@@ -734,6 +740,238 @@
      return iFragCount;
  }
  
@@ -254,6 +256,7 @@ diff -ruN a/iop/fs/bdmfs_fatfs/src/fs_driver.c b/iop/fs/bdmfs_fatfs/src/fs_drive
 +#define BDMFS_IOCTL_SYNC     0x0103
 +#define BDMFS_IOCTL_RESERVE  0x0104
 +#define BDMFS_IOCTL_COMMIT   0x0105
++#define BDMFS_DEVCTL_GETFREE 0x0110	/* (a devctl on the device: ata0:, usb0:) */
 +#ifndef FA_MODIFIED
 +#define FA_MODIFIED 0x40	/* (ff.c's) */
 +#endif
@@ -476,7 +479,7 @@ diff -ruN a/iop/fs/bdmfs_fatfs/src/fs_driver.c b/iop/fs/bdmfs_fatfs/src/fs_drive
  //---------------------------------------------------------------------------
  int fs_ioctl2(iop_file_t *fd, int cmd, void *data, unsigned int datalen, void *rdata, unsigned int rdatalen)
  {
-@@ -789,6 +1026,17 @@
+@@ -789,6 +1027,17 @@
          case USBMASS_IOCTL_GET_FRAGLIST:
              ret = get_frag_list(file, rdata, rdatalen);
              break;
@@ -494,3 +497,35 @@ diff -ruN a/iop/fs/bdmfs_fatfs/src/fs_driver.c b/iop/fs/bdmfs_fatfs/src/fs_drive
          case USBMASS_IOCTL_GET_DEVICE_NUMBER:
          {
              // Check for a return buffer and copy the device number. If no buffer is provided return an error.
+@@ -877,6 +1126,31 @@
+             ret = FR_OK;
+             break;
+         }
++        case BDMFS_DEVCTL_GETFREE: {
++            /* ps2-smbd: the volume's clusters, those free and their size (u64 each), for the size a client is
++               told (statvfs()); FatFs counts the free ones once (an exFAT drive's bitmap read through), then
++               keeps the count */
++            int vol = fs_driver_resolve_volume(fd->device->name, fd->unit);
++            char drive[3] = { 0, ':', 0 };
++            DWORD nfree = 0;
++            FATFS *fs = NULL;
++            u64 *out = (u64 *)buf;
++
++            if (vol < 0 || buf == NULL || buflen < 3 * sizeof(u64)) {
++                ret = -EINVAL;
++                break;
++            }
++            drive[0] = '0' + vol;
++            if (f_getfree(drive, &nfree, &fs) != FR_OK || fs == NULL) {
++                ret = -EIO;
++                break;
++            }
++            out[0] = (u64)fs->n_fatent - 2;
++            out[1] = (u64)nfree;
++            out[2] = (u64)fs->csize * RSV_SS(fs);
++            ret = 0;
++            break;
++        }
+         default: {
+             ret = -ENXIO;
+             break;

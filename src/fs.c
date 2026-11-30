@@ -1640,8 +1640,16 @@ static int set_info(struct smb2_server *srvr, struct smb2_context *smb2, struct 
 		tv[1].tv_usec = MTIME(&st).tv_nsec / 1000;
 		a = nt_to_timeval(le64(in + 8), &tv[0]);
 		w = nt_to_timeval(le64(in + 16), &tv[1]);
-		if ((a || w) && utimes(h->path, tv) < 0)
+		if ((a || w) && utimes(h->path, tv) < 0) {
+#ifdef _EE
+			/* the PS2's file systems keep no times they are given (bdmfs_fatfs has no chstat: EIO): the
+			   file keeps its own, as on a NAS whose file system cannot. Windows sets them after a copy, and
+			   took STATUS_INTERNAL_ERROR quietly */
+			if (errno == EIO || errno == ENOSYS)
+				return 0;
+#endif
 			return reply(smb2, SMB2_SET_INFO, status_of(errno));
+		}
 		return 0;
 	}
 	case SMB2_FILE_END_OF_FILE_INFORMATION:

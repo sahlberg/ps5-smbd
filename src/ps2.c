@@ -1160,6 +1160,24 @@ int statvfs(const char *path, struct statvfs *buf)
 	case HDD_FAILED: return -1;
 	default: break;
 	}
+	/* a USB drive or the hard drive's FAT/exFAT (our bdmfs_fatfs): its devctl, the volume's clusters, those free
+	   and their size (Windows saw 0 bytes free, and Explorer refuses a copy it thinks will not fit) */
+	if (!strncmp(path, "ata", 3) || !strncmp(path, "usb", 3) || !strncmp(path, "mass", 4)) {
+		const char *colon = strchr(path, ':');
+		uint64_t o[3];
+		char dev[16];
+
+		if (colon == NULL || (size_t)(colon - path) + 2 > sizeof(dev))
+			return -1;
+		memcpy(dev, path, colon - path + 1);
+		dev[colon - path + 1] = 0;
+		if (fileXioDevctl(dev, 0x0110 /* BDMFS_DEVCTL_GETFREE */, NULL, 0, o, sizeof(o)) != 0 || o[2] == 0)
+			return -1;
+		buf->f_bsize = buf->f_frsize = (unsigned long)o[2];
+		buf->f_blocks = (unsigned long)o[0];
+		buf->f_bfree = buf->f_bavail = (unsigned long)o[1];
+		return 0;
+	}
 	if (strncmp(path, "mc0:", 4) == 0)
 		port = 0;
 	else if (strncmp(path, "mc1:", 4) == 0)
