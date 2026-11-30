@@ -3,6 +3,37 @@
 > single-threaded copy is close behind: `cp` of Killer 7 (USA), 3.0 GB, from a NAS to `ata0:/DVD/` over a
 > Linux SMB mount took 4 min 42 s (10.65 MB/s). Reads from the hard drive are slower, about 6.7 MB/s.
 
+## How?
+
+From about 0.5 MB/s to about 11.3 MB/s for uploads to the fat PS2's hard drive:
+
+- **TCP/IP on the IOP:** lwIP runs on the IOP and SMB2 READ/WRITE are handled there. The EE only sees
+  control PDUs, so file data never crosses SIF.
+- **Bypass lwIP:** data is read and written straight out of SMAP's buffers. lwIP's connection state is
+  adjusted so it can take over when control passes back.
+- **Bypass the filesystem:** data is written straight to the ATA device through a non-blocking,
+  event-driven API, into clusters reserved in memory. The exFAT structures are fixed up when the file is
+  closed.
+- **No threads, no interrupts:** a single-threaded, non-blocking event loop drives RX → HDD and
+  HDD → TX as fast as possible.
+- **Steer the client with the window (SMB2 WRITEs):** the advertised window is managed in step with
+  SMAP's buffers, so they are always partly filled, never full and never empty: at most 10 segments
+  (SMAP's 16 KB), an ACK every 2 segments copied out, a peek window at each WRITE boundary, WRITEs
+  answered once their data is queued.
+- **Steer the client's segments with the window too:** the advertised window's edge is placed so that the
+  client cuts its segments where the next WRITE's data will start well aligned in the frames that follow
+  (the window held 2 bytes short; at a WRITE's end, a peek window up to the next WRITE's headers plus 2
+  bytes). Each frame then comes out of SMAP in one DMA with its payload landing aligned where the drive
+  wants it, and only the odd misaligned buffer is moved into line by the EE.
+- **No TCP checksums on receive:** received data is not summed; the Ethernet CRC is trusted.
+- **Precomputed checksums for reads:** for a large file that does not change (an ISO), the TCP sum of
+  each chunk is computed once into a table. READ frames are then sent straight from where the data lies,
+  with no copy and no checksum pass, while a reader thread reads ahead.
+- **Allocate before the data comes:** the file is grown ahead of the receive, never during it
+  (allocating mid-transfer stalled the receive long enough for SMAP's buffer to overrun).
+- **IOP CPU:** direct SMAP DMA, headers checked as 32-bit words, `-O2` instead of ps2sdk's `-Os`, a
+  hand-written receive loop (`rxfast.S`).
+
 > **PS2: put a `ps2-smbd.cfg` next to `ps2-smbd.elf`** (in the same folder, on the USB drive, memory card or
 > hard drive it is started from) to set the console's address and the login:
 >
