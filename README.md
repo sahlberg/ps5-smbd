@@ -1,7 +1,7 @@
 > **Fat PS2, hard drive (`ata0`), wired 100 Mbit Ethernet:** ISO images copy to the hard drive at about
 > 11.3 MB/s from clients that keep several writes in flight (the line's limit is about 11.8 MB/s). A
 > single-threaded copy is close behind: `cp` of Killer 7 (USA), 3.0 GB, from a NAS to `ata0:/DVD/` over a
-> Linux SMB mount took 4 min 42 s (10.65 MB/s). Reads are a little slower but still above 10 MB/s.
+> Linux SMB mount took 4 min 42 s (10.65 MB/s). Reads from the hard drive are slower, about 6.7 MB/s.
 
 > **PS2: put a `ps2-smbd.cfg` next to `ps2-smbd.elf`** (in the same folder, on the USB drive, memory card or
 > hard drive it is started from) to set the console's address and the login:
