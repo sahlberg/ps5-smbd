@@ -37,6 +37,8 @@ writer's events too), to see what waits on what.
 The bulk receive calls its sink's pump() (a new last member of struct bulk_sink, or NULL) while no frame waits, and
 spins instead of sleeping (it sleeps when the sink needs another thread, or nothing came for 2 ms); its delayed ACK
 goes by time (300 us without a frame), not by sleeps counted. Its frames' steps in the trace (codes 40-45).
+The bulk receive uses SMAP's trimmed calls (SmapRxBulk*(), SmapTxBulkAck()), and moves the headers it lends and
+reads by words.
 
 diff -ruN a/iop/tcpip/tcpip/Makefile b/iop/tcpip/tcpip/Makefile
 --- a/iop/tcpip/tcpip/Makefile
@@ -73,7 +75,7 @@ diff -ruN a/iop/tcpip/tcpip-netman/src/exports.tab b/iop/tcpip/tcpip-netman/src/
 diff -ruN a/iop/tcpip/tcpip-netman/src/imports.lst b/iop/tcpip/tcpip-netman/src/imports.lst
 --- a/iop/tcpip/tcpip-netman/src/imports.lst
 +++ b/iop/tcpip/tcpip-netman/src/imports.lst
-@@ -74,3 +74,27 @@
+@@ -74,3 +74,31 @@
  stdio_IMPORTS_start
  I_printf
  stdio_IMPORTS_end
@@ -100,6 +102,10 @@ diff -ruN a/iop/tcpip/tcpip-netman/src/imports.lst b/iop/tcpip/tcpip-netman/src/
 +I_SmapRxProbe
 +I_SmapRxDirectHdr
 +I_SmapRxDirectWhole
++I_SmapRxBulkNext
++I_SmapRxBulkWhole
++I_SmapRxBulkDone
++I_SmapTxBulkAck
 +smap_IMPORTS_end
 diff -ruN a/iop/tcpip/tcpip-netman/src/irx_imports.h b/iop/tcpip/tcpip-netman/src/irx_imports.h
 --- a/iop/tcpip/tcpip-netman/src/irx_imports.h
@@ -140,7 +146,7 @@ diff -ruN a/iop/tcpip/tcpip-netman/src/ps2ip.c b/iop/tcpip/tcpip-netman/src/ps2i
  	if((result = pNetIF->input(pInput, pNetIF)) != ERR_OK)
  		pbuf_free(pInput);
  
-@@ -262,8 +268,1472 @@
+@@ -262,8 +268,1484 @@
  	pbuf_free(packet);
  }
  
@@ -950,6 +956,20 @@ diff -ruN a/iop/tcpip/tcpip-netman/src/ps2ip.c b/iop/tcpip/tcpip-netman/src/ps2i
 +}
 +static u32 RecvAckSum;
 +
++/* n bytes between word-aligned buffers by words (the IOP has no data cache: sysclib's memcpy went by bytes) */
++static inline void RecvCopyW(void *dst, const void *src, u32 n)
++{
++	u32 *d = (u32 *)dst;
++	const u32 *q = (const u32 *)src;
++	u8 *db;
++	const u8 *sb;
++
++	for (; n >= 4; n -= 4)
++		*d++ = *q++;
++	for (db = (u8 *)d, sb = (const u8 *)q; n > 0; n--)
++		*db++ = *sb++;
++}
++
 +/* the connection of the bulk receive running, and the sequence number its ACK frame carries (RecvAckPrep()) */
 +static struct tcp_pcb *RecvPcb;
 +static u32 RecvAckSeq;
@@ -986,8 +1006,6 @@ diff -ruN a/iop/tcpip/tcpip-netman/src/ps2ip.c b/iop/tcpip/tcpip-netman/src/ps2i
 +static void RecvAck(u32 nxt, u32 wnd)
 +{
 +	u8 *tcp = RecvAckFrame + 14 + 20;
-+	void *frames[1] = { RecvAckFrame };
-+	unsigned short lens[1] = { BULK_HDRS };
 +	u32 a = BulkHalf(nxt >> 16), b = BulkHalf(nxt & 0xffff), c = BulkHalf(wnd);
 +	int tries, r = 0;
 +
@@ -1003,7 +1021,7 @@ diff -ruN a/iop/tcpip/tcpip-netman/src/ps2ip.c b/iop/tcpip/tcpip-netman/src/ps2i
 +	u32 ta = BulkClock();
 +
 +	ps2ip_trace_ev(TR_ACK, wnd / 1460);
-+	for (tries = 0; tries < 500 && (r = SmapTxDirect(frames, lens, 1)) == 0; tries++)
++	for (tries = 0; tries < 500 && (r = SmapTxBulkAck(RecvAckFrame, BULK_HDRS)) == 0; tries++)
 +		DelayThread(20);
 +	BulkProf(r_ack, ta);
 +	if (r != 1)
@@ -1179,7 +1197,7 @@ diff -ruN a/iop/tcpip/tcpip-netman/src/ps2ip.c b/iop/tcpip/tcpip-netman/src/ps2i
 +		if (r_last != 0)
 +			BulkStats.r_loop += (tl - r_last) >> 4;
 +		r_last = tl;
-+		n = SmapRxDirectNext(NULL);	/* (its headers below: with its data in one DMA, or by themselves) */
++		n = SmapRxBulkNext();	/* (its headers below: with its data in one DMA, or by themselves) */
 +		BulkStats.r_looks++;
 +		if (n <= 0) {
 +			/* nothing now: the sink's step (the drive), and room freed meanwhile reopens a window that had
@@ -1240,12 +1258,12 @@ diff -ruN a/iop/tcpip/tcpip-netman/src/ps2ip.c b/iop/tcpip/tcpip-netman/src/ps2i
 +
 +			if (p != NULL && avail >= (u32)n - hexp && ((u32)(p - hexp) & 3) == 0 &&
 +			    sink->headroom(sink->ctx) >= hexp) {
-+				memcpy(lent, p - hexp, hexp);
-+				if (SmapRxDirectWhole(p - hexp, (u32)n) == 0) {
-+					memcpy(hdr, p - hexp, 64);
++				RecvCopyW(lent, p - hexp, hexp);
++				if (SmapRxBulkWhole(p - hexp, (u32)n) == 0) {
++					RecvCopyW(hdr, p - hexp, 64);
 +					fast = p;
 +				}
-+				memcpy(p - hexp, lent, hexp);
++				RecvCopyW(p - hexp, lent, hexp);
 +			}
 +		}
 +		ps2ip_trace_ev(TR_F_DMA, fast != NULL);
@@ -1272,7 +1290,7 @@ diff -ruN a/iop/tcpip/tcpip-netman/src/ps2ip.c b/iop/tcpip/tcpip-netman/src/ps2i
 +		tot = be16_at(ip + 2);
 +		seq = be32_at(tcp + 4);
 +		if (hlen < 20 || tot < 20 + hlen || 14 + tot > (u32)n) {
-+			SmapRxDirectDone();
++			SmapRxBulkDone();
 +			continue;
 +		}
 +		plen = tot - 20 - hlen;
@@ -1303,7 +1321,7 @@ diff -ruN a/iop/tcpip/tcpip-netman/src/ps2ip.c b/iop/tcpip/tcpip-netman/src/ps2i
 +		if (plen == 0 || seq != nxt) {
 +			/* an ACK of nothing new, a window probe, a segment out of order or old: dropped, and our ACK says
 +			   where we are (the client sends again from there) */
-+			SmapRxDirectDone();
++			SmapRxBulkDone();
 +			if (plen > 0 || seq != nxt) {
 +				RecvStats.drops += plen > 0;
 +				w = RecvWindow(sink, nxt, end);
@@ -1381,7 +1399,7 @@ diff -ruN a/iop/tcpip/tcpip-netman/src/ps2ip.c b/iop/tcpip/tcpip-netman/src/ps2i
 +			if (memcmp(&again, tcp + 4, 4) != 0) {	/* (tcp + 4 is at 2 mod 4: bytes) */
 +				RecvStats.overrun++;
 +				why = 5;
-+				SmapRxDirectDone();
++				SmapRxBulkDone();
 +				break;
 +			}
 +		}
@@ -1389,14 +1407,14 @@ diff -ruN a/iop/tcpip/tcpip-netman/src/ps2ip.c b/iop/tcpip/tcpip-netman/src/ps2i
 +		nxt += k;
 +		progressed = 1;
 +		if (k < take) {
-+			SmapRxDirectDone();
++			SmapRxBulkDone();
 +			RecvStats.drops++;
 +			ack_now = 1;
 +		} else if (k < plen) {
 +			pass = 1;	/* the rest of the segment is the next PDU's: lwIP's (it drops what is before nxt) */
 +		} else {
 +			tq = BulkClock();
-+			SmapRxDirectDone();
++			SmapRxBulkDone();
 +			BulkProf(r_done, tq);
 +		}
 +		segs++;
@@ -1616,7 +1634,7 @@ diff -ruN a/iop/tcpip/tcpip-netman/src/ps2ip.c b/iop/tcpip/tcpip-netman/src/ps2i
 diff -ruN a/iop/tcpip/tcpip-netman/src/smap_direct.h b/iop/tcpip/tcpip-netman/src/smap_direct.h
 --- a/iop/tcpip/tcpip-netman/src/smap_direct.h
 +++ b/iop/tcpip/tcpip-netman/src/smap_direct.h
-@@ -0,0 +1,41 @@
+@@ -0,0 +1,50 @@
 +/* ps2-smbd's direct transmit and receive in our smap.irx (exports 4-11 of its smap table;
 +   patches/ps2sdk-smap-ztxdirect.patch) */
 +#ifndef SMAP_DIRECT_H
@@ -1639,6 +1657,11 @@ diff -ruN a/iop/tcpip/tcpip-netman/src/smap_direct.h b/iop/tcpip/tcpip-netman/sr
 +extern u32 SmapRxProbe(u32 *word);
 +extern void SmapRxDirectHdr(u32 *hdr);
 +extern int SmapRxDirectWhole(void *dst, unsigned int len);
++/* the bulk receive's own (no lock: SMAP is its own meanwhile; no Tx work with each look; its ACKs out at once) */
++extern int SmapRxBulkNext(void);
++extern int SmapRxBulkWhole(void *dst, unsigned int len);
++extern void SmapRxBulkDone(void);
++extern int SmapTxBulkAck(const void *frame, unsigned int length);
 +
 +#define smap_IMPORTS_start DECLARE_IMPORT_TABLE(smap, 1, 1)
 +#define smap_IMPORTS_end END_IMPORT_TABLE
@@ -1656,5 +1679,9 @@ diff -ruN a/iop/tcpip/tcpip-netman/src/smap_direct.h b/iop/tcpip/tcpip-netman/sr
 +#define I_SmapRxProbe DECLARE_IMPORT(15, SmapRxProbe)
 +#define I_SmapRxDirectHdr DECLARE_IMPORT(16, SmapRxDirectHdr)
 +#define I_SmapRxDirectWhole DECLARE_IMPORT(17, SmapRxDirectWhole)
++#define I_SmapRxBulkNext DECLARE_IMPORT(18, SmapRxBulkNext)
++#define I_SmapRxBulkWhole DECLARE_IMPORT(19, SmapRxBulkWhole)
++#define I_SmapRxBulkDone DECLARE_IMPORT(20, SmapRxBulkDone)
++#define I_SmapTxBulkAck DECLARE_IMPORT(21, SmapTxBulkAck)
 +
 +#endif
