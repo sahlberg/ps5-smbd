@@ -39,6 +39,8 @@ spins instead of sleeping (it sleeps when the sink needs another thread, or noth
 goes by time (300 us without a frame), not by sleeps counted. Its frames' steps in the trace (codes 40-45).
 The bulk receive uses SMAP's trimmed calls (SmapRxBulk*(), SmapTxBulkAck()), and moves the headers it lends and
 reads by words.
+Its frames' headers are checked by halfwords against values kept as the frame holds them (every IP and TCP field
+lies at 2 mod 4: no 32-bit loads, no memcmp()).
 
 diff -ruN a/iop/tcpip/tcpip/Makefile b/iop/tcpip/tcpip/Makefile
 --- a/iop/tcpip/tcpip/Makefile
@@ -146,7 +148,7 @@ diff -ruN a/iop/tcpip/tcpip-netman/src/ps2ip.c b/iop/tcpip/tcpip-netman/src/ps2i
  	if((result = pNetIF->input(pInput, pNetIF)) != ERR_OK)
  		pbuf_free(pInput);
  
-@@ -262,8 +268,1484 @@
+@@ -262,8 +268,1503 @@
  	pbuf_free(packet);
  }
  
@@ -1030,6 +1032,16 @@ diff -ruN a/iop/tcpip/tcpip-netman/src/ps2ip.c b/iop/tcpip/tcpip-netman/src/ps2i
 +	RecvAcked = nxt;
 +}
 +
++/* a frame's headers by halfwords: past the 14-byte Ethernet header every IP and TCP field lies at 2 mod 4, so no
++   32-bit load; memcmp() and byte-by-byte assembly were some 12 us a frame. hw[k] is the frame's bytes 2k, 2k+1 as
++   they lie (the IOP is little-endian): compared against values kept the same way, swapped only for numbers */
++typedef u16 u16_alias __attribute__((may_alias));
++static inline u32 RecvSwap16(u32 x)
++{
++	return ((x >> 8) | (x << 8)) & 0xffff;
++}
++#define RECV_BE32(hw, k) (RecvSwap16((hw)[k]) << 16 | RecvSwap16((hw)[(k) + 1]))
++
 +/* a clock for the receive's idle times: the timer's counter (36.864 per us), or the system time's */
 +static inline u32 RecvTicks(void)
 +{
@@ -1133,8 +1145,10 @@ diff -ruN a/iop/tcpip/tcpip-netman/src/ps2ip.c b/iop/tcpip/tcpip-netman/src/ps2i
 +	u32 idle = 0, r_last = 0, hexp = 14 + 20 + 20;	/* hexp: the headers' length the connection's frames had */
 +	u8 lent[68] __attribute__((aligned(4)));
 +	const u8 *fast;
-+	u8 remote[4], local[4];
++	u8 remote[4] __attribute__((aligned(4))), local[4] __attribute__((aligned(4)));
 +	u16 lport, rport;
++	u32 rip0, rip1, lip0, lip1, rport_n, lport_n;	/* as the frame's halfwords hold them */
++	const u16_alias *hw = (const u16_alias *)(const void *)hdr;
 +	int result = -1, pass = 0, spins = 0, progressed = 0;
 +
 +	BulkTimerInit();
@@ -1165,6 +1179,12 @@ diff -ruN a/iop/tcpip/tcpip-netman/src/ps2ip.c b/iop/tcpip/tcpip-netman/src/ps2i
 +	rport = pcb->remote_port;
 +	memcpy(remote, &ip_2_ip4(&pcb->remote_ip)->addr, 4);
 +	memcpy(local, &ip_2_ip4(&pcb->local_ip)->addr, 4);
++	rip0 = ((const u16_alias *)(const void *)remote)[0];
++	rip1 = ((const u16_alias *)(const void *)remote)[1];
++	lip0 = ((const u16_alias *)(const void *)local)[0];
++	lip1 = ((const u16_alias *)(const void *)local)[1];
++	rport_n = RecvSwap16(rport);
++	lport_n = RecvSwap16(lport);
 +	UNLOCK_TCPIP_CORE();
 +
 +	/* what lwIP holds first (nothing new reaches it now) */
@@ -1271,24 +1291,25 @@ diff -ruN a/iop/tcpip/tcpip-netman/src/ps2ip.c b/iop/tcpip/tcpip-netman/src/ps2i
 +			SmapRxDirectHdr(hdr);
 +		BulkProf(r_next, tl);
 +		/* the connection's TCP over IPv4 without options or fragments; anything else is lwIP's */
-+		if (n < 14 + 20 + 20 || be16_at(f + 12) != 0x0800 || ip[0] != 0x45 || ip[9] != 6 ||
-+		    (be16_at(ip + 6) & 0x3fff) != 0 || memcmp(ip + 12, remote, 4) != 0 || memcmp(ip + 16, local, 4) != 0 ||
-+		    be16_at(tcp) != rport || be16_at(tcp + 2) != lport) {
++		/* (hw[6] the Ethertype, hw[10] the fragment field, hw[13..16] the addresses, hw[17..18] the ports) */
++		if (n < 14 + 20 + 20 || hw[6] != 0x0008 || ip[0] != 0x45 || ip[9] != 6 || (hw[10] & 0xff3f) != 0 ||
++		    hw[13] != rip0 || hw[14] != rip1 || hw[15] != lip0 || hw[16] != lip1 || hw[17] != rport_n ||
++		    hw[18] != lport_n) {
 +			SmapRxDirectPass();
 +			RecvStats.passed++;
 +			continue;
 +		}
 +		flags = tcp[13];
-+		last_seq = be32_at(tcp + 4);
-+		last_plen = (u32)flags << 16 | (be16_at(ip + 2) & 0xffff);
++		tot = RecvSwap16(hw[8]);
++		seq = RECV_BE32(hw, 19);
++		last_seq = seq;
++		last_plen = (u32)flags << 16 | tot;
 +		if (flags & (TCP_SYN | TCP_FIN | TCP_RST | TCP_URG)) {
 +			why = 2;
 +			pass = 1;	/* the connection ends (or something unusual): lwIP's, after it knows where we are */
 +			break;
 +		}
 +		hlen = (u32)(tcp[12] >> 4) * 4;
-+		tot = be16_at(ip + 2);
-+		seq = be32_at(tcp + 4);
 +		if (hlen < 20 || tot < 20 + hlen || 14 + tot > (u32)n) {
 +			SmapRxBulkDone();
 +			continue;
@@ -1306,7 +1327,7 @@ diff -ruN a/iop/tcpip/tcpip-netman/src/ps2ip.c b/iop/tcpip/tcpip-netman/src/ps2i
 +			seq = nxt;
 +		}
 +		/* an ACK of data of ours lwIP keeps (a reply): the frame is lwIP's, its data taken from lwIP after */
-+		if (seq == nxt && (flags & TCP_ACK) && pcb->unacked != NULL && TCP_SEQ_GT(be32_at(tcp + 8), pcb->lastack)) {
++		if (seq == nxt && (flags & TCP_ACK) && pcb->unacked != NULL && TCP_SEQ_GT(RECV_BE32(hw, 21), pcb->lastack)) {
 +			if (!RecvSync(s, pcb, nxt))
 +				break;
 +			SmapRxDirectPass();

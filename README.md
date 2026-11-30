@@ -56,7 +56,7 @@ Build options besides the address:
   of its segments' checksums. The table (`.NAME.smbdsum` beside the file, hidden from listings) is made in the
   background once no file is open, for files of 32 MiB or more on `ata0` that are read or written (DVD images);
   the IOP then sends their data without summing it. Writing to the file drops its table, and closing it makes
-  a new one; renaming or deleting the file renames or deletes its table. Uploads to the hard drive: about 7.9 MB/s
+  a new one; renaming or deleting the file renames or deletes its table. Uploads to the hard drive: about 8.1 MB/s
   (wired client, 1 MiB WRITEs), the file's clusters reserved in memory on exFAT (a free run found in the bitmap,
   attached to the file when it is closed or flushed: nothing changes on the drive till then) and its sectors
   written past FatFs, by a writer driven as events from the network receive's loop between frames (one thread
