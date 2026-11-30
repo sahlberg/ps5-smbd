@@ -56,11 +56,12 @@ Build options besides the address:
   of its segments' checksums. The table (`.NAME.smbdsum` beside the file, hidden from listings) is made in the
   background once no file is open, for files of 32 MiB or more on `ata0` that are read or written (DVD images);
   the IOP then sends their data without summing it. Writing to the file drops its table, and closing it makes
-  a new one; renaming or deleting the file renames or deletes its table. Uploads to the hard drive: about 8.5 MB/s
+  a new one; renaming or deleting the file renames or deletes its table. Uploads to the hard drive: about 9.9 MB/s
   (wired client, 1 MiB WRITEs), the file's clusters reserved in memory on exFAT (a free run found in the bitmap,
   attached to the file when it is closed or flushed: nothing changes on the drive till then) and its sectors
   written past FatFs, by a writer driven as events from the network receive's loop between frames (one thread
-  working, no sleeps, no SMAP interrupts meanwhile), the data moved into line for the drive's DMA by the EE (a TCP payload lies at 2 mod 4 in its frame). WRITEs are answered
+  working, no sleeps, no SMAP interrupts meanwhile), the data moved into line for the drive's DMA by the EE when it must (a TCP payload lies at 2 mod 4 in its
+  frame; a window 2 bytes short at each WRITE's end makes the client's segments carry the data lined up). WRITEs are answered
   once the IOP has their data (write-back): a write that fails afterwards is told with the file's next WRITE, FLUSH
   or CLOSE, which wait for the file's data to be written, as READs of it do; the
   FAT/exFAT driver (bdmfs_fatfs) is built from ps2sdk's source with ioctls for that

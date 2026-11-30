@@ -41,6 +41,10 @@ The bulk receive uses SMAP's trimmed calls (SmapRxBulk*(), SmapTxBulkAck()), and
 reads by words.
 Its frames' headers are checked by halfwords against values kept as the frame holds them (every IP and TCP field
 lies at 2 mod 4: no 32-bit loads, no memcmp()).
+The window's edge past a WRITE's data (the bulk receive's last ACK, and lwIP's announced edge when it takes over)
+is 2 bytes short of lwIP's window: the client sends the next WRITE up to there with a segment of a length 2 mod 4,
+and its frames then hold the data so that the file's sectors start on word boundaries where the frame's DMA puts
+them. ps2ips' buffers then need no moving into line by the EE.
 
 diff -ruN a/iop/tcpip/tcpip/Makefile b/iop/tcpip/tcpip/Makefile
 --- a/iop/tcpip/tcpip/Makefile
@@ -148,7 +152,7 @@ diff -ruN a/iop/tcpip/tcpip-netman/src/ps2ip.c b/iop/tcpip/tcpip-netman/src/ps2i
  	if((result = pNetIF->input(pInput, pNetIF)) != ERR_OK)
  		pbuf_free(pInput);
  
-@@ -262,8 +268,1503 @@
+@@ -262,8 +268,1516 @@
  	pbuf_free(packet);
  }
  
@@ -895,6 +899,14 @@ diff -ruN a/iop/tcpip/tcpip-netman/src/ps2ip.c b/iop/tcpip/tcpip-netman/src/ps2i
 +							   has to run first (the receive sleeps) */
 +};
 +
++/* the window's edge past a WRITE's data 2 bytes short of lwIP's window (here and when lwIP takes over again,
++   RecvSync()): the client, sending the next WRITE, stops there with a segment of a length 2 mod 4 (118 bytes
++   of a 1448-byte MSS, 1458 of 1460) and cuts its full segments from there. Its data then lies in each frame
++   so that the file's sectors start on word boundaries where the frame's DMA puts them (a TCP payload lies at
++   2 mod 4 in its frame): no buffer has to be moved into line by the EE (two SIF DMAs of it, which held the
++   IOP's memory). Cut from the WRITE's start, every buffer had to be. */
++#define RECV_WND_SKEW	2
++
 +#define RECV_IDLE_US		100	/* the receive sleeps (some 300 us, the IOP's alarms): its sink waits for a lower
 +					   thread, or nothing came for RECV_SPIN_US */
 +#define RECV_SPIN_US		2000	/* no frame and nothing for the sink to do: spun this long before sleeping */
@@ -1106,8 +1118,11 @@ diff -ruN a/iop/tcpip/tcpip-netman/src/ps2ip.c b/iop/tcpip/tcpip-netman/src/ps2i
 +			return ok;
 +		}
 +		pcb->rcv_nxt = nxt;
-+		pcb->rcv_wnd = pcb->rcv_ann_wnd = TCP_WND;
-+		pcb->rcv_ann_right_edge = nxt + TCP_WND;
++		/* the window announced skewed (RECV_WND_SKEW), not lwIP's own: what lwIP holds unread is TCP_WND less
++		   rcv_wnd (the bulk receive's start). lwIP keeps announcing this edge until it could move it an MSS on */
++		pcb->rcv_wnd = TCP_WND;
++		pcb->rcv_ann_wnd = TCP_WND - RECV_WND_SKEW;
++		pcb->rcv_ann_right_edge = nxt + TCP_WND - RECV_WND_SKEW;
 +		tcp_clear_flags(pcb, TF_ACK_DELAY | TF_ACK_NOW);
 +	}
 +	UNLOCK_TCPIP_CORE();
@@ -1122,7 +1137,7 @@ diff -ruN a/iop/tcpip/tcpip-netman/src/ps2ip.c b/iop/tcpip/tcpip-netman/src/ps2i
 +
 +static u32 RecvWindow(const struct bulk_sink *sink, u32 nxt, u32 end)
 +{
-+	u32 w = sink->space(sink->ctx), cap = end - nxt + TCP_WND;
++	u32 w = sink->space(sink->ctx), cap = end - nxt + TCP_WND - RECV_WND_SKEW;
 +
 +	if (w > cap)
 +		w = cap;
@@ -1447,6 +1462,8 @@ diff -ruN a/iop/tcpip/tcpip-netman/src/ps2ip.c b/iop/tcpip/tcpip-netman/src/ps2i
 +		if (TCP_SEQ_LT(nxt, high))
 +			ack_now = 1;
 +		w = RecvWindow(sink, nxt, end);
++		if (nxt == end)
++			w = TCP_WND - RECV_WND_SKEW;	/* (what follows is lwIP's: its window, its edge skewed) */
 +		if (segs == 2 || segs == 4 || segs == 8 || segs == 16 || segs == 32 ||
 +		    (segs > 32 && segs % RECV_ACK_EVERY == 0) || nxt == end || ack_now ||
 +		    (edge - nxt < 4 * 1460 && TCP_SEQ_GT(nxt + w, edge + 4 * 1460))) {
