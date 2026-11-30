@@ -1982,7 +1982,7 @@ static void trace_dump(int s)
 void ps2_offload_unregister(int sock, const uint8_t file_id[16])
 {
 	uint8_t arg[16];
-	uint32_t st[28] = { 0 }, b[72] = { 0 }; /* ps2ips' offload_stats; ps2ip-nm's bulk counters, the SMAP driver's timing */
+	uint32_t st[28] = { 0 }, b[73] = { 0 }; /* ps2ips' offload_stats; ps2ip-nm's bulk counters, the SMAP driver's timing */
 	int s = ps2sdk_get_iop_fd(sock);
 
 	if (sums_open_files > 0)
@@ -2050,6 +2050,8 @@ void ps2_offload_unregister(int sock, const uint8_t file_id[16])
 		         "whole DMA: before %lu, SpdDmaTransfer %lu, PIO tail %lu, stopped %lu",
 		         (unsigned long)b[64], (unsigned long)b[65], (unsigned long)b[66], (unsigned long)b[67],
 		         (unsigned long)b[68], (unsigned long)b[69], (unsigned long)b[70], (unsigned long)b[71]);
+	if (smbd_trace && b[72] != 0)
+		smbd_log("bulk receive: %lu frames taken by smap.irx's hand-written receive", (unsigned long)b[72]);
 	if (smbd_trace && b[52] != 0 && b[51] != 0)
 		smbd_log("bulk receive time, ms: frames' headers %lu, their data %lu, the sink and window %lu, freeing them %lu, "
 		         "ACKs %lu, sleeping with nothing there %lu; the loop whole %lu; %lu frames in %lu looks, %lu in one DMA",

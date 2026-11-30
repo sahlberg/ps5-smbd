@@ -92,7 +92,7 @@ echo "libps2ips ${PS2SDK_COMMIT:0:8} in $out_ips"
 # with the image's srxfixup, which ps2sdk's rules would otherwise build with a host compiler
 mkdir -p "$sdk/tools/srxfixup/bin"
 cp "$PS2SDK/bin/srxfixup" "$sdk/tools/srxfixup/bin/srxfixup"
-IOP_CFLAGS="-DBUFF_SIZE=$PS2IPS_BUFF_SIZE" make -C "$sdk/iop/tcpip/tcpips" PS2SDKSRC="$sdk" >/dev/null
+IOP_CFLAGS="-DBUFF_SIZE=$PS2IPS_BUFF_SIZE" IOP_OPTFLAGS="${PS2_IOP_OPT:--Os}" make -C "$sdk/iop/tcpip/tcpips" PS2SDKSRC="$sdk" >/dev/null
 irx="$(find "$sdk/iop/tcpip/tcpips" -name ps2ips.irx | head -1)"
 [[ -n "$irx" ]] || { echo "ps2ips.irx not built" >&2; exit 1; }
 mkdir -p "$(dirname "$out_irx")"
@@ -104,7 +104,7 @@ echo "ps2ips.irx ${PS2SDK_COMMIT:0:8} (BUFF_SIZE $PS2IPS_BUFF_SIZE) in $out_irx"
 # PS2IP_NM_FASTPATH: frames SMAP can DMA as they are, copy and checksum in one pass (patches/ps2sdk-zfast-lwip.patch)
 # BULK_PROF (make ps2 PS2_PROF=1): the bulk send's time profile (patches/ps2sdk-zgbulk-ps2ip-nm.patch), in the trace log
 IOP_CFLAGS="-DTCP_SND_BUF=$((1460 * PS2IP_NM_SND_SEGS)) -DMEMP_NUM_TCP_SEG=$((4 * PS2IP_NM_SND_SEGS)) -DTCP_WND=$PS2IP_NM_TCP_WND -DPBUF_POOL_SIZE=$PS2IP_NM_POOL -DLWIP_SO_SNDTIMEO=1 -DPS2IP_NM_FASTPATH -DBULK_PROF=${PS2_PROF:-0}" \
-  make -C "$sdk/iop/tcpip/tcpip-netman" PS2SDKSRC="$sdk" >/dev/null
+  IOP_OPTFLAGS="${PS2_IOP_OPT:--Os}" make -C "$sdk/iop/tcpip/tcpip-netman" PS2SDKSRC="$sdk" >/dev/null
 nm_irx="$(find "$sdk/iop/tcpip/tcpip-netman" -name ps2ip-nm.irx | head -1)"
 [[ -n "$nm_irx" ]] || { echo "ps2ip-nm.irx not built" >&2; exit 1; }
 cp "$nm_irx" "$out_nm"
@@ -114,10 +114,10 @@ echo "ps2ip-nm.irx ${PS2SDK_COMMIT:0:8} (TCP_SND_BUF $PS2IP_NM_SND_SEGS segments
 # changes (patches/ps2sdk-smap-*.patch, ps2sdk-dev9-*.patch, ps2sdk-atad-*.patch): what ps2ip-nm.irx sends
 # through, in the builds with lwIP on the IOP (SMAP's direct Tx DMA takes dev9's DMA lock, which the hard drive's
 # ATA DMA waits on; ps2ips drives the hard drive without waiting)
-make -C "$sdk/iop/dev9/dev9" PS2SDKSRC="$sdk" >/dev/null
+IOP_OPTFLAGS="${PS2_IOP_OPT:--Os}" make -C "$sdk/iop/dev9/dev9" PS2SDKSRC="$sdk" >/dev/null
 make -C "$sdk/iop/dev9/ata_bd" PS2SDKSRC="$sdk" >/dev/null
 make -C "$sdk/iop/network/netman" PS2SDKSRC="$sdk" >/dev/null
-make -C "$sdk/iop/network/smap" PS2SDKSRC="$sdk" >/dev/null
+IOP_OPTFLAGS="${PS2_IOP_OPT:--Os}" make -C "$sdk/iop/network/smap" PS2SDKSRC="$sdk" >/dev/null
 smap_irx="$(find "$sdk/iop/network/smap" -name smap.irx | head -1)"
 netman_irx="$(find "$sdk/iop/network/netman" -name netman.irx | head -1)"
 dev9_irx="$(find "$sdk/iop/dev9/dev9" -name ps2dev9.irx | head -1)"

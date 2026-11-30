@@ -33,6 +33,24 @@ throughout, when no one holds the channel (dev9's export 18): SpdDmaTransfer() s
 times and called back twice, some 4 us a frame. Its waits are bounded: a DMA that does not end is stopped and
 counted, not hung on. A small frame (the bulk receive's ACK) is written into the Tx buffer straight (SmapTxSmall()),
 without the DMA's bookkeeping: an ACK some 10 us instead of 20.
+The bulk receive's frame taken whole in one call (export 23 SmapRxBulkFast(), struct smap_rx_fast): found, read
+by one DMA into place with its headers in the bytes before (kept meanwhile), checked against the connection, and
+freed; anything else is left current to the caller. Its common case (54 bytes of headers: lwIP's TCP has no
+options; no frame current; the DMA channel free) is hand-written (src/rxfast.S, a leaf called with interrupts
+suspended), the rest in C (SmapRxFastC()). A frame under one 64-byte block is not read so (a DMA of no blocks
+never ends).
+diff -ruN a/iop/network/smap/Makefile b/iop/network/smap/Makefile
+--- a/iop/network/smap/Makefile
++++ b/iop/network/smap/Makefile
+@@ -38,7 +38,7 @@
+ 	system/sysclib \
+ 	system/threadman
+ 
+-IOP_OBJS ?= exports.o main.o smap.o xfer.o ipstack.o imports.o
++IOP_OBJS ?= exports.o main.o smap.o xfer.o rxfast.o ipstack.o imports.o
+ 
+ ifneq (x$(LWIP_DHCP),x0)
+ IOP_CFLAGS += -DLWIP_DHCP=1
 diff -ruN a/iop/network/smap/src/exports.tab b/iop/network/smap/src/exports.tab
 --- a/iop/network/smap/src/exports.tab
 +++ b/iop/network/smap/src/exports.tab
@@ -60,7 +78,7 @@ diff -ruN a/iop/network/smap/src/exports.tab b/iop/network/smap/src/exports.tab
  
  #if defined(BUILDING_SMAP_NETMAN) || defined(BUILDING_SMAP_NETDEV)
  DECLARE_EXPORT_TABLE(smap, 1, 1)
-@@ -5,6 +25,25 @@
+@@ -5,6 +25,26 @@
  	DECLARE_EXPORT(_retonly)
  	DECLARE_EXPORT(_retonly)
  	DECLARE_EXPORT(_retonly)
@@ -83,6 +101,7 @@ diff -ruN a/iop/network/smap/src/exports.tab b/iop/network/smap/src/exports.tab
 +	DECLARE_EXPORT(SmapRxBulkDone)
 +	DECLARE_EXPORT(SmapTxBulkAck)
 +	DECLARE_EXPORT(SmapBulkFlush)
++	DECLARE_EXPORT(SmapRxBulkFast)
  END_EXPORT_TABLE
  #endif
  
@@ -112,7 +131,7 @@ diff -ruN a/iop/network/smap/src/include/main.h b/iop/network/smap/src/include/m
 diff -ruN a/iop/network/smap/src/include/xfer.h b/iop/network/smap/src/include/xfer.h
 --- a/iop/network/smap/src/include/xfer.h
 +++ b/iop/network/smap/src/include/xfer.h
-@@ -6,5 +6,39 @@
+@@ -6,5 +6,58 @@
  
  extern int HandleRxIntr(struct SmapDriverData *SmapDrivPrivData);
  extern int HandleTxReqs(struct SmapDriverData *SmapDrivPrivData);
@@ -135,7 +154,7 @@ diff -ruN a/iop/network/smap/src/include/xfer.h b/iop/network/smap/src/include/x
 +   clock SmapProfInit() was given (SMAP_PROF_*); no clock, no timing */
 +enum { SMAP_PROF_FIN_DMA, SMAP_PROF_FIN_PIO, SMAP_PROF_TX_INTR, SMAP_PROF_TX_REQS, SMAP_PROF_TX_START,
 +       SMAP_PROF_TX_CALL, SMAP_PROF_RX_HANDLE, SMAP_PROF_FIN_WAITED, SMAP_PROF_W_PRE, SMAP_PROF_W_DMA,
-+       SMAP_PROF_W_PIO, SMAP_PROF_RX_STUCK, SMAP_PROF_N };
++       SMAP_PROF_W_PIO, SMAP_PROF_RX_STUCK, SMAP_PROF_RX_ASM, SMAP_PROF_N };
 +extern u32 SmapProf[SMAP_PROF_N];
 +extern u32 (*SmapProfClockFn)(void);
 +static inline u32 SmapProfClock(void)
@@ -149,9 +168,373 @@ diff -ruN a/iop/network/smap/src/include/xfer.h b/iop/network/smap/src/include/x
 +extern int SmapRxWhole(struct SmapDriverData *SmapDrivPrivData, void *dst, unsigned int len);
 +extern void SmapRxRead(struct SmapDriverData *SmapDrivPrivData, unsigned int off, void *dst, unsigned int len);
 +extern void SmapRxDone(struct SmapDriverData *SmapDrivPrivData);
++/* ps2-smbd: the bulk receive's frame taken whole in one call (SmapRxBulkFast()): the connection's next full-size
++   segment, in order, from SMAP's buffer straight to where its payload belongs. The offsets are fixed (an assembly
++   version reads them) */
++struct smap_rx_fast {
++    unsigned char *dst;     /*  0 where the payload goes; dst - hexp is word aligned */
++    unsigned int room;      /*  4 payload bytes that may go there */
++    unsigned int hexp;      /*  8 the headers' bytes before the payload (14 + 20 + the TCP header) */
++    unsigned int nxt;       /* 12 the sequence number it must have */
++    unsigned int t6, t7, t8, t9; /* 16 the connection's header words 6-9 (t6: the upper half, t9: the lower) */
++    unsigned int unacked;   /* 32 nonzero: lwIP has data out (an ACK of it past lastack is lwIP's) */
++    unsigned int lastack;   /* 36 */
++    unsigned int n;         /* 40 out: the frame's length (0: none) */
++    unsigned int hdr[16];   /* 44 out: its header words (3-11 when it was read into place) */
++    unsigned int lent[17];  /* 108 the bytes before dst, kept while the headers lie there */
++};
++/* the payload's length when the frame was taken (its data in place, the frame freed); 0 none there; -1 read into
++   place, hdr[3..11] its headers, but it is not that segment (the caller looks at it, the frame current); -2 not
++   read (the caller takes it its way) */
++extern int SmapRxFast(struct SmapDriverData *SmapDrivPrivData, struct smap_rx_fast *f);
 +extern void SmapRxPass(struct SmapDriverData *SmapDrivPrivData);
  
  #endif
+diff -ruN a/iop/network/smap/src/rxfast.S b/iop/network/smap/src/rxfast.S
+--- a/iop/network/smap/src/rxfast.S
++++ b/iop/network/smap/src/rxfast.S
+@@ -0,0 +1,341 @@
++/* ps2-smbd: SmapRxFastAsm(), SmapRxFast()'s common case by hand (xfer.c has it in C, and the wrapper that calls
++   this: interrupts suspended, the DEV9 DMA channel free, no frame current, 54 bytes of headers before the payload:
++   TCP without options, as lwIP's connections are). A leaf: no stack, no calls.
++
++   a0: struct smap_rx_fast *f (xfer.h: its offsets below), a1: struct smap_fast_ctx *c (xfer.c: the driver's
++   smap_regbase, its Rx BDs, SPD_R_DMA_CTRL as the C driver has them); the DEV9 DMA channel at 0xbf801510.
++
++   Returns as SmapRxFast(): the payload's length (taken, the frame freed), 0 none, -1 read into place but not the
++   connection's next segment (f->hdr[3..11] its headers, the frame current), -2 not read (current), -3 a frame with
++   an error (the C way drops it).
++
++   The R3000A: a loaded register is not ready for the next instruction (the load delay), and the instruction after
++   a branch is executed (the delay slot); both filled with work where there is some (.set noreorder). */
++
++#define F_DST   0
++#define F_ROOM  4
++#define F_NXT   12
++#define F_T6    16
++#define F_T7    20
++#define F_T8    24
++#define F_T9    28
++#define F_UNACK 32
++#define F_LACK  36
++#define F_N     40
++#define F_HDR   44
++#define F_LENT  108
++#define HEXP    54
++#define SPINS   40000
++/* struct smap_fast_ctx (xfer.c) */
++#define C_BDIDX   0
++#define C_CUR     4
++#define C_DMACTRL 8
++#define C_REGS    12
++#define C_RXBD    16
++#define C_SPDCTRL 20
++/* SMAP's registers from smap_regbase (smapregs.h) */
++#define R_CTRL      0xf30
++#define R_RD_PTR    0xf34
++#define R_SIZE      0xf38
++#define R_FRAME_CNT 0xf3c
++#define R_FRAME_DEC 0xf40
++#define R_DATA      0x1100
++
++	.text
++	.set	noreorder
++	.set	noat
++
++/* the 52 + 2 bytes before the payload: kept in f->lent (save) or put back (restore); a = t6 */
++	.macro	LENT_SAVE
++	lw	$2, 0($14)
++	lw	$3, 4($14)
++	lw	$24, 8($14)
++	sw	$2, F_LENT+0($4)
++	lw	$2, 12($14)
++	sw	$3, F_LENT+4($4)
++	lw	$3, 16($14)
++	sw	$24, F_LENT+8($4)
++	lw	$24, 20($14)
++	sw	$2, F_LENT+12($4)
++	lw	$2, 24($14)
++	sw	$3, F_LENT+16($4)
++	lw	$3, 28($14)
++	sw	$24, F_LENT+20($4)
++	lw	$24, 32($14)
++	sw	$2, F_LENT+24($4)
++	lw	$2, 36($14)
++	sw	$3, F_LENT+28($4)
++	lw	$3, 40($14)
++	sw	$24, F_LENT+32($4)
++	lw	$24, 44($14)
++	sw	$2, F_LENT+36($4)
++	lw	$2, 48($14)
++	sw	$3, F_LENT+40($4)
++	lhu	$25, 52($14)
++	sw	$24, F_LENT+44($4)
++	sw	$2, F_LENT+48($4)
++	sh	$25, F_LENT+52($4)
++	.endm
++
++	.macro	LENT_RESTORE
++	lw	$2, F_LENT+0($4)
++	lw	$3, F_LENT+4($4)
++	lw	$24, F_LENT+8($4)
++	sw	$2, 0($14)
++	lw	$2, F_LENT+12($4)
++	sw	$3, 4($14)
++	lw	$3, F_LENT+16($4)
++	sw	$24, 8($14)
++	lw	$24, F_LENT+20($4)
++	sw	$2, 12($14)
++	lw	$2, F_LENT+24($4)
++	sw	$3, 16($14)
++	lw	$3, F_LENT+28($4)
++	sw	$24, 20($14)
++	lw	$24, F_LENT+32($4)
++	sw	$2, 24($14)
++	lw	$2, F_LENT+36($4)
++	sw	$3, 28($14)
++	lw	$3, F_LENT+40($4)
++	sw	$24, 32($14)
++	lw	$24, F_LENT+44($4)
++	sw	$2, 36($14)
++	lw	$2, F_LENT+48($4)
++	sw	$3, 40($14)
++	lhu	$25, F_LENT+52($4)
++	sw	$24, 44($14)
++	sw	$2, 48($14)
++	sh	$25, 52($14)
++	.endm
++
++/* rd = the byte swap of rs (a 32-bit big-endian number); clobbers $1 */
++	.macro	BSWAP rd, rs
++	sll	\rd, \rs, 24
++	srl	$1, \rs, 24
++	or	\rd, \rd, $1
++	andi	$1, \rs, 0xff00
++	sll	$1, $1, 8
++	or	\rd, \rd, $1
++	srl	$1, \rs, 8
++	andi	$1, $1, 0xff00
++	or	\rd, \rd, $1
++	.endm
++
++/* registers: a0 $4 f, a1 $5 c, t0 $8 SMAP's registers, t1 $9 &RxBDIndex, t2 $10 the BD, t3 $11 the length,
++   t4 $12 the frame's place in the Rx buffer, t5 $13 its length rounded, t6 $14 a (dst - 54), t7 $15 the payload's
++   length; v0 $2, v1 $3, a2 $6, a3 $7, t8 $24, t9 $25, at $1 scratch */
++
++	.globl	SmapRxFastAsm
++	.ent	SmapRxFastAsm
++SmapRxFastAsm:
++	lw	$8, C_REGS($5)		# smap_regbase
++	lw	$9, C_BDIDX($5)		# &RxBDIndex
++	lw	$10, C_RXBD($5)		# the Rx BDs
++	lbu	$2, R_FRAME_CNT($8)
++	lbu	$3, 0($9)		# RxBDIndex
++	beqz	$2, .Lnone
++	andi	$3, $3, 63		# (delay)
++	sll	$3, $3, 3
++	addu	$10, $10, $3		# the BD
++	lhu	$2, 0($10)		# its ctrl_stat
++	lhu	$11, 4($10)		# its length
++	andi	$3, $2, 0x8000		# empty
++	bnez	$3, .Lnone
++	andi	$3, $2, 0x027f		# (delay) any error
++	bnez	$3, .Lerror
++	lhu	$12, 6($10)		# (delay) its place
++	sw	$11, F_N($4)
++	addiu	$13, $11, 3
++	li	$3, -4
++	and	$13, $13, $3		# rounded
++	addiu	$15, $11, -HEXP		# the payload's length
++	blez	$15, .Lnotfit
++	lw	$2, F_ROOM($4)		# (delay)
++	sltiu	$3, $11, 64		# under one DMA block (a DMA of none never ends): the C way
++	bnez	$3, .Lnotfit
++	nop
++	sltiu	$3, $11, 1515
++	beqz	$3, .Lnotfit
++	sltu	$3, $2, $15		# (delay) room < payload
++	bnez	$3, .Lnotfit
++	lw	$14, F_DST($4)		# (delay)
++	sh	$12, R_RD_PTR($8)	# the frame's start
++	addiu	$14, $14, -HEXP		# a: where the frame goes
++	LENT_SAVE
++	/* the frame's whole 64-byte blocks by DMA (as SmapRxDma()) */
++	srl	$6, $11, 6		# blocks
++	lw	$3, C_DMACTRL($5)	# SPD_R_DMA_CTRL's value
++	lw	$7, C_SPDCTRL($5)	# SPD_R_DMA_CTRL
++	sh	$6, R_SIZE($8)
++	lui	$24, 0xbf80
++	sh	$3, 0($7)
++	li	$3, 2
++	sb	$3, R_CTRL($8)		# DMAEN
++	sw	$14, 0x1510($24)	# madr
++	sll	$3, $6, 16
++	ori	$3, $3, 16
++	sw	$3, 0x1514($24)		# bcr: blocks of 16 words
++	lui	$3, 0x4100
++	ori	$3, $3, 0x0200
++	sw	$3, 0x1518($24)		# chcr: started (30, TR, CO; to memory)
++	lui	$7, 0x0100		# TR
++	li	$25, SPINS
++.Lw1:	lw	$3, 0x1518($24)
++	addiu	$25, $25, -1
++	and	$3, $3, $7
++	bnez	$3, .Lw1busy
++	nop
++.Lw2:	lbu	$3, R_CTRL($8)
++	addiu	$25, $25, -1
++	andi	$3, $3, 2
++	bnez	$3, .Lw2busy
++	sll	$3, $6, 6		# (delay) the blocks' bytes
++	/* the tail (up to 15 words) by hand */
++	addu	$6, $14, $3		# where it goes
++	subu	$7, $13, $3
++	beqz	$7, .Ltaildone
++	addu	$7, $6, $7		# (delay) its end
++.Ltail:	lw	$3, R_DATA($8)
++	addiu	$6, $6, 4
++	bne	$6, $7, .Ltail
++	sw	$3, -4($6)		# (delay)
++.Ltaildone:
++	/* the headers where they lie: the connection's (as xfer.c's SmapRxFastC()) */
++	lw	$2, 12($14)		# word 3: the Ethertype, IP version and length
++	lw	$3, 20($14)		# word 5: the fragment field, TTL, protocol
++	lui	$6, 0x00ff
++	ori	$6, $6, 0xffff
++	and	$2, $2, $6
++	lui	$6, 0x0045
++	ori	$6, $6, 0x0008
++	bne	$2, $6, .Lnotours
++	lui	$6, 0xff00		# (delay)
++	ori	$6, $6, 0xff3f
++	and	$3, $3, $6
++	lui	$6, 0x0600
++	bne	$3, $6, .Lnotours
++	lw	$2, 24($14)		# (delay) word 6
++	lw	$6, F_T6($4)
++	lw	$3, 28($14)		# word 7
++	srl	$2, $2, 16
++	sll	$2, $2, 16
++	bne	$2, $6, .Lnotours
++	lw	$6, F_T7($4)		# (delay)
++	lw	$2, 32($14)		# word 8
++	bne	$3, $6, .Lnotours
++	lw	$6, F_T8($4)		# (delay)
++	lw	$3, 36($14)		# word 9: the destination port, the sequence number's upper half
++	bne	$2, $6, .Lnotours
++	lw	$6, F_T9($4)		# (delay)
++	andi	$25, $3, 0xffff
++	bne	$25, $6, .Lnotours
++	lw	$2, 44($14)		# (delay) word 11: the ACK number's lower half, the header length, flags
++	lw	$25, 16($14)		# word 4: the IP total length
++	srl	$6, $2, 24		# the flags
++	andi	$7, $6, 0x27		# FIN, SYN, RST, URG
++	bnez	$7, .Lnotours
++	srl	$7, $2, 18		# (delay)
++	andi	$7, $7, 0x3c		# the TCP header's length
++	xori	$7, $7, HEXP - 34
++	bnez	$7, .Lnotours
++	andi	$7, $25, 0xffff		# (delay) the total length, big-endian
++	srl	$24, $7, 8
++	sll	$7, $7, 8
++	or	$7, $7, $24
++	andi	$7, $7, 0xffff
++	addiu	$7, $7, 14
++	bne	$7, $11, .Lnotours
++	lw	$24, 40($14)		# (delay) word 10: the sequence number's lower half, the ACK's upper
++	lw	$7, F_NXT($4)
++	srl	$3, $3, 16
++	sll	$25, $24, 16
++	or	$3, $3, $25		# the sequence number as it lies
++	BSWAP	$25, $3
++	bne	$25, $7, .Lnotours
++	lw	$7, F_UNACK($4)		# (delay)
++	andi	$25, $6, 0x10		# ACK
++	beqz	$7, .Lours
++	srl	$3, $24, 16		# (delay)
++	beqz	$25, .Lours
++	sll	$25, $2, 16		# (delay)
++	or	$3, $3, $25		# the ACK number as it lies
++	BSWAP	$25, $3
++	lw	$7, F_LACK($4)
++	nop
++	subu	$25, $25, $7
++	bgtz	$25, .Lnotours		# past lwIP's lastack: lwIP's
++	nop
++.Lours:
++	LENT_RESTORE
++	addu	$2, $12, $13
++	sh	$2, R_RD_PTR($8)	# past the frame
++	sb	$0, R_FRAME_DEC($8)
++	li	$2, 0x8000
++	sh	$2, 0($10)		# the BD empty
++	lbu	$2, 0($9)
++	nop
++	addiu	$2, $2, 1
++	sb	$2, 0($9)		# RxBDIndex++
++	jr	$31
++	move	$2, $15			# (delay) the payload's length
++
++.Lw1busy:
++	bnez	$25, .Lw1
++	nop
++	b	.Lstuck
++	nop
++.Lw2busy:
++	bnez	$25, .Lw2
++	nop
++.Lstuck:	/* the DMA did not end: stopped; the frame current for the C way */
++	sw	$0, 0x1518($24)
++	sb	$0, R_CTRL($8)
++	b	.Lrestore
++	li	$15, -2			# (delay)
++
++.Lnotours:	/* read into place, not the connection's next segment: its headers to f->hdr[3..11] */
++	lw	$2, 12($14)
++	lw	$3, 16($14)
++	lw	$6, 20($14)
++	sw	$2, F_HDR+12($4)
++	lw	$2, 24($14)
++	sw	$3, F_HDR+16($4)
++	lw	$3, 28($14)
++	sw	$6, F_HDR+20($4)
++	lw	$6, 32($14)
++	sw	$2, F_HDR+24($4)
++	lw	$2, 36($14)
++	sw	$3, F_HDR+28($4)
++	lw	$3, 40($14)
++	sw	$6, F_HDR+32($4)
++	lw	$6, 44($14)
++	sw	$2, F_HDR+36($4)
++	sw	$3, F_HDR+40($4)
++	sw	$6, F_HDR+44($4)
++	li	$15, -1
++.Lrestore:
++	LENT_RESTORE
++	b	.Lcurrent
++	nop
++
++.Lnotfit:
++	li	$15, -2
++.Lcurrent:	/* the frame left current (SmapRxCur: have, pointer, length, rounded, bd) */
++	lw	$3, C_CUR($5)
++	li	$2, 1
++	sw	$2, 0($3)
++	sh	$12, 4($3)
++	sh	$11, 6($3)
++	sh	$13, 8($3)
++	sw	$10, 12($3)
++	jr	$31
++	move	$2, $15
++
++.Lerror:
++	jr	$31
++	li	$2, -3
++.Lnone:
++	sw	$0, F_N($4)
++	jr	$31
++	move	$2, $0
++	.end	SmapRxFastAsm
 diff -ruN a/iop/network/smap/src/smap.c b/iop/network/smap/src/smap.c
 --- a/iop/network/smap/src/smap.c
 +++ b/iop/network/smap/src/smap.c
@@ -165,7 +548,7 @@ diff -ruN a/iop/network/smap/src/smap.c b/iop/network/smap/src/smap.c
          SmapDrivPrivData->TxDNVBDIndex++;
          SmapDrivPrivData->NumPacketsInTx--;
      }
-@@ -470,6 +471,360 @@
+@@ -470,6 +471,366 @@
  }
  
  #ifdef SMAP_RX_PACKETS_POLLING_MODE
@@ -475,6 +858,12 @@ diff -ruN a/iop/network/smap/src/smap.c b/iop/network/smap/src/smap.c
 +    SmapRxDone(&SmapDriverData);
 +}
 +
++/* (export 23) the connection's next segment whole, straight (SmapRxFast()) */
++int SmapRxBulkFast(struct smap_rx_fast *f)
++{
++    return SmapRxFast(&SmapDriverData, f);
++}
++
 +/* a small frame (an ACK, under 256 bytes) into the Tx FIFO by hand and Tx channel 0 told, now: 1, or 0 no room
 +   (sent BDs freed when they run short) */
 +int SmapTxBulkAck(const void *frame, unsigned int length)
@@ -526,7 +915,7 @@ diff -ruN a/iop/network/smap/src/smap.c b/iop/network/smap/src/smap.c
  static unsigned int RxIntrPollingTimerCB(struct SmapDriverData *SmapDrivPrivData)
  {
      iSetEventFlag(SmapDrivPrivData->Dev9IntrEventFlag, SMAP_EVENT_INTR);
-@@ -557,7 +912,14 @@
+@@ -557,7 +918,14 @@
                      }
                      if (IntrReg & SMAP_INTR_RXEND) {
                          SMAP_REG16(SMAP_R_INTR_CLR) = SMAP_INTR_RXEND;
@@ -542,7 +931,7 @@ diff -ruN a/iop/network/smap/src/smap.c b/iop/network/smap/src/smap.c
                      }
                      if (IntrReg & SMAP_INTR_RXDNV) {
                          SMAP_REG16(SMAP_R_INTR_CLR) = SMAP_INTR_RXDNV;
-@@ -568,18 +930,42 @@
+@@ -568,18 +936,42 @@
                      }
                      if (IntrReg & SMAP_INTR_TXDNV) {
                          SMAP_REG16(SMAP_R_INTR_CLR) = SMAP_INTR_TXDNV;
@@ -591,7 +980,7 @@ diff -ruN a/iop/network/smap/src/smap.c b/iop/network/smap/src/smap.c
  #ifdef SMAP_RX_PACKETS_POLLING_MODE
              SpdIntrEnable(SMAP_INTR_EMAC3 | SMAP_INTR_RXDNV);
  
-@@ -600,11 +986,7 @@
+@@ -600,11 +992,7 @@
              SpdIntrEnable(DEV9_SMAP_INTR_MASK2);
  #endif
  
@@ -604,7 +993,7 @@ diff -ruN a/iop/network/smap/src/smap.c b/iop/network/smap/src/smap.c
  
              // Do the link check, only if there has not been any incoming traffic in a while.
              if (PacketCount) {
-@@ -1627,7 +2009,7 @@
+@@ -1627,7 +2015,7 @@
  
      SMAP_EMAC3_SET32(SMAP_R_EMAC3_INTER_FRAME_GAP, 4);
      // Tx threshold, (12+1)*64=832.
@@ -633,7 +1022,7 @@ diff -ruN a/iop/network/smap/src/xfer.c b/iop/network/smap/src/xfer.c
  static inline void CopyToFIFO(volatile u8 *smap_regbase, const void *buffer, unsigned int length)
  {
      int i, result;
-@@ -210,6 +213,410 @@
+@@ -210,6 +213,552 @@
      return NumPacketsReceived;
  }
  
@@ -970,6 +1359,148 @@ diff -ruN a/iop/network/smap/src/xfer.c b/iop/network/smap/src/xfer.c
 +    return 0;
 +}
 +
++/* the bulk receive's frame whole (struct smap_rx_fast): found, read by one DMA into place with its headers in the
++   bytes before (kept meanwhile), checked against the connection, freed; anything else left current to the caller */
++static int SmapRxFastC(struct SmapDriverData *SmapDrivPrivData, struct smap_rx_fast *f)
++{
++    USE_SMAP_RX_BD;
++    volatile u8 *smap_regbase = SmapDrivPrivData->smap_regbase;
++    volatile smap_bd_t *bd;
++    unsigned int hexp = f->hexp, len, rounded, plen, blocks, i, words, hw = hexp >> 2, flags, x;
++    u16 ctrl_stat, pointer;
++    u32 *a, *h = (u32 *)f->hdr;
++
++    if (SmapRxCur.have) {
++        f->n = SmapRxCur.length;
++        return -2;
++    }
++    if (SMAP_REG8(SMAP_R_RXFIFO_FRAME_CNT) == 0) {
++        f->n = 0;
++        return 0;
++    }
++    bd        = &rx_bd[SmapDrivPrivData->RxBDIndex % SMAP_BD_MAX_ENTRY];
++    ctrl_stat = bd->ctrl_stat;
++    if (ctrl_stat & SMAP_BD_RX_EMPTY) {
++        f->n = 0;
++        return 0;
++    }
++    if (ctrl_stat & (SMAP_BD_RX_INRANGE | SMAP_BD_RX_OUTRANGE | SMAP_BD_RX_FRMTOOLONG | SMAP_BD_RX_BADFCS |
++                     SMAP_BD_RX_ALIGNERR | SMAP_BD_RX_SHORTEVNT | SMAP_BD_RX_RUNTFRM | SMAP_BD_RX_OVERRUN)) {
++        f->n = SmapRxNext(SmapDrivPrivData, NULL);	/* (dropped and counted there) */
++        return f->n != 0 ? -2 : 0;
++    }
++    len               = bd->length;
++    rounded           = (len + 3) & ~3;
++    pointer           = bd->pointer;
++    SmapRxCur.have    = 1;
++    SmapRxCur.pointer = pointer;
++    SmapRxCur.length  = len;
++    SmapRxCur.rounded = rounded;
++    SmapRxCur.bd      = bd;
++    f->n              = len;
++    plen              = len - hexp;
++    if (len <= hexp || len < SMAP_RXWHOLE_WORDS * 4 || len > 1514 || plen > f->room)
++        return -2;	/* (under one DMA block: no DMA, SmapRxWhole() reads it by hand) */
++    a = (u32 *)(f->dst - hexp);
++    for (i = 0; i < hw; i++)
++        f->lent[i] = a[i];
++    if (hexp & 2)
++        ((u16 *)f->lent)[hw * 2] = ((u16 *)a)[hw * 2];
++    SMAP_REG16(SMAP_R_RXFIFO_RD_PTR) = pointer;
++    blocks = len / (SMAP_RXWHOLE_WORDS * 4);
++    if (SmapRxDma(smap_regbase, a, blocks, SMAP_RXWHOLE_WORDS) < 0) {
++        for (i = 0; i < hw; i++)
++            a[i] = f->lent[i];
++        if (hexp & 2)
++            ((u16 *)a)[hw * 2] = ((u16 *)f->lent)[hw * 2];
++        return -2;
++    }
++    words = rounded >> 2;
++    for (i = blocks * SMAP_RXWHOLE_WORDS; i < words; i++)
++        a[i] = SMAP_REG32(SMAP_R_RXFIFO_DATA);
++    for (i = 3; i < 12; i++)
++        h[i] = a[i];
++    for (i = 0; i < hw; i++)
++        a[i] = f->lent[i];
++    if (hexp & 2)
++        ((u16 *)a)[hw * 2] = ((u16 *)f->lent)[hw * 2];
++    /* the connection's: the Ethertype and IP version, the fragment field and protocol, the addresses and ports */
++    if ((h[3] & 0x00ffffff) != 0x00450008 || (h[5] & 0xff00ff3f) != 0x06000000 || (h[6] & 0xffff0000) != f->t6 ||
++        h[7] != f->t7 || h[8] != f->t8 || (h[9] & 0xffff) != f->t9)
++        return -1;
++    flags = h[11] >> 24;
++    if (flags & 0x27)	/* FIN, SYN, RST, URG */
++        return -1;
++    if (14 + 20 + ((h[11] >> 18) & 0x3c) != hexp)	/* the TCP header's length */
++        return -1;
++    x = h[4] & 0xffff;	/* the IP total length, big-endian */
++    if (14 + (((x >> 8) | (x << 8)) & 0xffff) != len)
++        return -1;
++    x = (h[9] >> 16) | (h[10] << 16);	/* the sequence number, big-endian */
++    if (((x >> 24) | ((x >> 8) & 0xff00) | ((x << 8) & 0xff0000) | (x << 24)) != f->nxt)
++        return -1;
++    if (f->unacked && (flags & 0x10)) {
++        x = (h[10] >> 16) | (h[11] << 16);	/* the ACK number */
++        x = (x >> 24) | ((x >> 8) & 0xff00) | ((x << 8) & 0xff0000) | (x << 24);
++        if ((int)(x - f->lastack) > 0)
++            return -1;
++    }
++    SMAP_REG16(SMAP_R_RXFIFO_RD_PTR)   = pointer + rounded;
++    SMAP_REG8(SMAP_R_RXFIFO_FRAME_DEC) = 0;
++    bd->ctrl_stat                      = SMAP_BD_RX_EMPTY;
++    SmapDrivPrivData->RxBDIndex++;
++    SmapRxCur.have = 0;
++    return (int)plen;
++}
++
++/* SmapRxFastC()'s common case by hand (rxfast.S): no frame current, TCP without options (54 bytes of headers), the
++   DEV9 DMA channel free; called with interrupts suspended (nothing takes the channel meanwhile). -3 from it: a
++   frame with an error, which the C way drops */
++#ifndef SMAP_RXFAST_ASM
++#define SMAP_RXFAST_ASM 1
++#endif
++struct smap_fast_ctx
++{
++    unsigned char *bdidx;
++    void *cur;
++    unsigned int dmactrl;
++    volatile u8 *regs;
++    volatile smap_bd_t *rxbd;
++    volatile u16 *spdctrl;
++};
++extern int SmapRxFastAsm(struct smap_rx_fast *f, const struct smap_fast_ctx *c);
++static struct smap_fast_ctx SmapFastCtx;
++
++int SmapRxFast(struct SmapDriverData *SmapDrivPrivData, struct smap_rx_fast *f)
++{
++    if (SMAP_RXFAST_ASM && !SmapRxCur.have && f->hexp == 54) {
++        int intr, r;
++
++        if (SmapFastCtx.bdidx == NULL) {
++            USE_SPD_REGS;
++
++            SmapFastCtx.bdidx   = &SmapDrivPrivData->RxBDIndex;
++            SmapFastCtx.cur     = &SmapRxCur;
++            USE_SMAP_RX_BD;
++
++            SmapFastCtx.dmactrl = (SPD_REG16(SPD_R_REV_1) < 17) ? (1 & 0x03) | 0x04 : 1 | 0x06;
++            SmapFastCtx.regs    = SmapDrivPrivData->smap_regbase;
++            SmapFastCtx.rxbd    = rx_bd;
++            SmapFastCtx.spdctrl = &SPD_REG16(SPD_R_DMA_CTRL);
++        }
++        CpuSuspendIntr(&intr);
++        if (SpdDmaUsers() == 0) {
++            r = SmapRxFastAsm(f, &SmapFastCtx);
++            CpuResumeIntr(intr);
++            SmapProf[SMAP_PROF_RX_ASM] += r > 0;	/* (frames it took, counted always) */
++            if (r != -3)
++                return r;
++        } else
++            CpuResumeIntr(intr);
++    }
++    return SmapRxFastC(SmapDrivPrivData, f);
++}
++
 +/* len bytes of the frame from off to dst */
 +void SmapRxRead(struct SmapDriverData *SmapDrivPrivData, unsigned int off, void *dst, unsigned int len)
 +{
@@ -1044,7 +1575,7 @@ diff -ruN a/iop/network/smap/src/xfer.c b/iop/network/smap/src/xfer.c
  int HandleTxReqs(struct SmapDriverData *SmapDrivPrivData)
  {
      int result;
-@@ -228,16 +635,19 @@
+@@ -228,16 +777,19 @@
  
          data = NULL;
          if ((length = SMAPCommonTxPacketNext(SmapDrivPrivData, &data, &pbuf)) < 1) {
@@ -1064,7 +1595,7 @@ diff -ruN a/iop/network/smap/src/xfer.c b/iop/network/smap/src/xfer.c
              return result; // Out of FIFO space
          }
  
-@@ -263,6 +673,7 @@
+@@ -263,6 +815,7 @@
          BD_ptr->pointer                    = BD_data_ptr;
          SMAP_REG8(SMAP_R_TXFIFO_FRAME_INC) = 0;
          BD_ptr->ctrl_stat                  = SMAP_BD_TX_READY | SMAP_BD_TX_GENFCS | SMAP_BD_TX_GENPAD;
