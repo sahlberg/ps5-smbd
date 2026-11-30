@@ -51,6 +51,9 @@ the next WRITE's data) is taken too, part by part, inside a frame as well; lwIP'
 segments and 118 bytes past it (the next PDU's headers and 2 bytes of a WRITE's data) and is held there till the
 client has sent up to it (5 ms at most): it cuts its segments there, and the next WRITE's data lies lined up for the
 drive. The window's cap is exact, not rounded down to a segment.
+The bulk receive checks a frame's headers by six masked words against the connection's, and keeps the sink's
+buffer where it goes on cached: frames DMA'd there one after the other, told to the sink in one go (its room and
+headroom asked once a buffer, not with each frame).
 
 diff -ruN a/iop/tcpip/tcpip/Makefile b/iop/tcpip/tcpip/Makefile
 --- a/iop/tcpip/tcpip/Makefile
@@ -159,7 +162,7 @@ diff -ruN a/iop/tcpip/tcpip-netman/src/ps2ip.c b/iop/tcpip/tcpip-netman/src/ps2i
  	if((result = pNetIF->input(pInput, pNetIF)) != ERR_OK)
  		pbuf_free(pInput);
  
-@@ -262,8 +268,1664 @@
+@@ -262,8 +268,1724 @@
  	pbuf_free(packet);
  }
  
@@ -1103,12 +1106,32 @@ diff -ruN a/iop/tcpip/tcpip-netman/src/ps2ip.c b/iop/tcpip/tcpip-netman/src/ps2i
 +	return sink->pump(sink->ctx);
 +}
 +
++/* the sink's buffer where the bulk receive goes on, cached: frames DMA'd whole there one after the other, told to the
++   sink (took()) in one go when the buffer runs out or anything else asks the sink; its room and headroom asked once
++   a buffer, not with each frame (some five calls into ps2ips a frame) */
++static struct {
++	const struct bulk_sink *sink;
++	u8 *p;			/* where the next frame's data goes, or NULL (asked anew) */
++	u32 avail, head, due;	/* room left there; the buffer's bytes before p; put there, not yet told */
++} RecvBuf;
++
++static inline void RecvTell(void)
++{
++	if (RecvBuf.due != 0) {
++		RecvBuf.sink->took(RecvBuf.sink->ctx, RecvBuf.due);
++		RecvBuf.due = 0;
++	}
++	RecvBuf.p = NULL;
++}
++
++
 +/* what lwIP holds of the connection, not yet read, into the sink (up to end), waiting for room as needed (the
 +   frames coming meanwhile wait in SMAP's buffer): nxt follows. -1 when no room came for seconds. */
 +static int RecvDrain(int s, const struct bulk_sink *sink, u32 *nxt, u32 end)
 +{
 +	int waits = 0;
 +
++	RecvTell();
 +	while (TCP_SEQ_LT(*nxt, end)) {
 +		u32 avail = 0;
 +		u8 *p = sink->room(sink->ctx, 4, &avail);
@@ -1167,9 +1190,21 @@ diff -ruN a/iop/tcpip/tcpip-netman/src/ps2ip.c b/iop/tcpip/tcpip-netman/src/ps2i
 +   not yet their data (a buffer's worth of the file, 15768 bytes on, turned up where it did not belong) */
 +#define RECV_WND_MAX	(10 * 1460)
 +
++/* the sink's room for the window: the cached buffer's when it holds a whole window, else the sink's less what it
++   has not been told of yet (the cache stays: a frame may have gone to it already, not yet counted) */
++static inline u32 RecvSpace(const struct bulk_sink *sink)
++{
++	u32 room;
++
++	if (RecvBuf.p != NULL && RecvBuf.avail >= RECV_WND_MAX)
++		return RecvBuf.avail;
++	room = sink->space(sink->ctx);
++	return room > RecvBuf.due ? room - RecvBuf.due : 0;
++}
++
 +static u32 RecvWindow(const struct bulk_sink *sink, u32 nxt, u32 end, u32 mss)
 +{
-+	u32 w = sink->space(sink->ctx), cap = end - nxt + RECV_TAIL(sink, mss);
++	u32 w = RecvSpace(sink), cap = end - nxt + RECV_TAIL(sink, mss);
 +
 +	if (w > RECV_WND_MAX)
 +		w = RECV_WND_MAX;
@@ -1193,6 +1228,7 @@ diff -ruN a/iop/tcpip/tcpip-netman/src/ps2ip.c b/iop/tcpip/tcpip-netman/src/ps2i
 +{
 +	u32 k = 0;
 +
++	RecvTell();
 +	while (k < len) {
 +		u32 avail = 0, c;
 +		u8 *p = sink->room(sink->ctx, (off + k) & 3, &avail);
@@ -1220,6 +1256,7 @@ diff -ruN a/iop/tcpip/tcpip-netman/src/ps2ip.c b/iop/tcpip/tcpip-netman/src/ps2i
 +{
 +	int kind;
 +
++	RecvTell();
 +	if (!RecvSync(s, pcb, nxt))
 +		return -1;
 +	kind = sink->next(sink->ctx, len);
@@ -1242,6 +1279,7 @@ diff -ruN a/iop/tcpip/tcpip-netman/src/ps2ip.c b/iop/tcpip/tcpip-netman/src/ps2i
 +	u8 remote[4] __attribute__((aligned(4))), local[4] __attribute__((aligned(4)));
 +	u16 lport, rport;
 +	u32 rip0, rip1, lip0, lip1, rport_n, lport_n;	/* as the frame's halfwords hold them */
++	u32 tmpl6, tmpl7, tmpl8, tmpl9;			/* the connection's header words (the check) */
 +	const u16_alias *hw = (const u16_alias *)(const void *)hdr;
 +	int result = -1, pass = 0, spins = 0, progressed = 0;
 +	int hdr_phase = 0, stopped = 0;	/* taking the next PDU's headers (the window held); ended there (not failed) */
@@ -1250,6 +1288,9 @@ diff -ruN a/iop/tcpip/tcpip-netman/src/ps2ip.c b/iop/tcpip/tcpip-netman/src/ps2i
 +	u32 mss = 1448;			/* the client's segments' payload, the largest seen */
 +
 +	BulkTimerInit();
++	RecvBuf.sink = sink;
++	RecvBuf.p = NULL;
++	RecvBuf.due = 0;
 +	ps2ip_trace_ev(TR_ENTER, len >> 10);
 +	SmapDirectBegin();
 +	ps2ip_trace_ev(TR_DIRECT, 0);
@@ -1283,6 +1324,10 @@ diff -ruN a/iop/tcpip/tcpip-netman/src/ps2ip.c b/iop/tcpip/tcpip-netman/src/ps2i
 +	lip1 = ((const u16_alias *)(const void *)local)[1];
 +	rport_n = RecvSwap16(rport);
 +	lport_n = RecvSwap16(lport);
++	tmpl6 = rip0 << 16;		/* the frame's words 6-9, as they lie (hw[] pairs) */
++	tmpl7 = rip1 | lip0 << 16;
++	tmpl8 = lip1 | rport_n << 16;
++	tmpl9 = lport_n;
 +	UNLOCK_TCPIP_CORE();
 +
 +	/* what lwIP holds first (nothing new reaches it now) */
@@ -1408,11 +1453,19 @@ diff -ruN a/iop/tcpip/tcpip-netman/src/ps2ip.c b/iop/tcpip/tcpip-netman/src/ps2i
 +		fast = NULL;
 +		if (sink->headroom != NULL && !hdr_phase && (u32)n > hexp && (u32)n <= 1514 &&
 +		    end - nxt >= (u32)n - hexp) {
-+			u32 avail = 0;
-+			u8 *p = sink->room(sink->ctx, hexp & 3, &avail);
++			u32 avail, head;
++			u8 *p;
 +
-+			if (p != NULL && avail >= (u32)n - hexp && ((u32)(p - hexp) & 3) == 0 &&
-+			    sink->headroom(sink->ctx) >= hexp) {
++			if (RecvBuf.p == NULL || RecvBuf.avail < (u32)n - hexp) {
++				RecvTell();
++				RecvBuf.avail = 0;
++				RecvBuf.p = sink->room(sink->ctx, hexp & 3, &RecvBuf.avail);
++				RecvBuf.head = RecvBuf.p != NULL ? sink->headroom(sink->ctx) : 0;
++			}
++			p = RecvBuf.p;
++			avail = RecvBuf.avail;
++			head = RecvBuf.head;
++			if (p != NULL && avail >= (u32)n - hexp && ((u32)(p - hexp) & 3) == 0 && head >= hexp) {
 +				RecvCopyW(lent, p - hexp, hexp);
 +				if (SmapRxBulkWhole(p - hexp, (u32)n) == 0) {
 +					RecvCopyW(hdr, p - hexp, 64);
@@ -1427,9 +1480,10 @@ diff -ruN a/iop/tcpip/tcpip-netman/src/ps2ip.c b/iop/tcpip/tcpip-netman/src/ps2i
 +		BulkProf(r_next, tl);
 +		/* the connection's TCP over IPv4 without options or fragments; anything else is lwIP's */
 +		/* (hw[6] the Ethertype, hw[10] the fragment field, hw[13..16] the addresses, hw[17..18] the ports) */
-+		if (n < 14 + 20 + 20 || hw[6] != 0x0008 || ip[0] != 0x45 || ip[9] != 6 || (hw[10] & 0xff3f) != 0 ||
-+		    hw[13] != rip0 || hw[14] != rip1 || hw[15] != lip0 || hw[16] != lip1 || hw[17] != rport_n ||
-+		    hw[18] != lport_n) {
++		/* by the headers' words against the connection's (RecvTmpl): the Ethertype and IP version, the fragment
++		   field and protocol, the addresses, the ports; not the TOS, TTL or checksum */
++		if (n < 14 + 20 + 20 || (hdr[3] & 0x00ffffff) != 0x00450008 || (hdr[5] & 0xff00ff3f) != 0x06000000 ||
++		    (hdr[6] & 0xffff0000) != tmpl6 || hdr[7] != tmpl7 || hdr[8] != tmpl8 || (hdr[9] & 0xffff) != tmpl9) {
 +			SmapRxDirectPass();
 +			RecvStats.passed++;
 +			continue;
@@ -1490,7 +1544,7 @@ diff -ruN a/iop/tcpip/tcpip-netman/src/ps2ip.c b/iop/tcpip/tcpip-netman/src/ps2i
 +			continue;
 +		}
 +		take = LWIP_MIN(plen, end - nxt);
-+		if (sink->space(sink->ctx) < take) {
++		if (RecvSpace(sink) < take) {
 +			/* no room for it yet (the client may send what lwIP offered before): the frame stays in SMAP's
 +			   buffer until the writer frees one */
 +			if ((++spins & 63) == 0) {
@@ -1507,7 +1561,7 @@ diff -ruN a/iop/tcpip/tcpip-netman/src/ps2ip.c b/iop/tcpip/tcpip-netman/src/ps2i
 +			RecvStats.waits++;
 +			if (RecvPump(sink) > 0)
 +				continue;	/* (the drive frees a buffer) */
-+			ps2ip_trace_ev(TR_NOROOM, sink->space(sink->ctx) >> 4);
++			ps2ip_trace_ev(TR_NOROOM, RecvSpace(sink) >> 4);
 +			DelayThread(RECV_IDLE_US);
 +			ps2ip_trace_ev(TR_WAKE, 1);
 +			continue;
@@ -1516,12 +1570,20 @@ diff -ruN a/iop/tcpip/tcpip-netman/src/ps2ip.c b/iop/tcpip/tcpip-netman/src/ps2i
 +		ps2ip_trace_ev(TR_F_HDR, 0);
 +		if (fast != NULL && h == hexp && take == plen && plen == (u32)n - hexp) {
 +			/* its data where it belongs already (the one DMA above) */
-+			tq = BulkClock();
-+			sink->took(sink->ctx, plen);
-+			BulkProf(r_sink, tq);
++			/* (told to the sink later, with the buffer's next frames: RecvTell()) */
++			if (RecvBuf.p == fast) {
++				RecvBuf.p += plen;
++				RecvBuf.avail -= plen;
++				RecvBuf.head += plen;
++				RecvBuf.due += plen;
++			} else {
++				sink->took(sink->ctx, plen);	/* (the cache dropped meanwhile: its place is the sink's) */
++			}
 +			k = plen;
 +			BulkStats.r_whole++;
 +		}
++		if (k < take)
++			RecvTell();	/* (the split read asks the sink itself) */
 +		for (; k < take;) {
 +			u32 avail = 0, c;
 +			u8 *p;
@@ -1630,6 +1692,7 @@ diff -ruN a/iop/tcpip/tcpip-netman/src/ps2ip.c b/iop/tcpip/tcpip-netman/src/ps2i
 +		if (pass || stopped || why == 6)
 +			break;
 +	}
++	RecvTell();
 +	if (TCP_SEQ_GEQ(nxt, end) || stopped)
 +		result = 0;
 +	ps2ip_trace_ev(TR_END, (u32)(result & 0xff));
