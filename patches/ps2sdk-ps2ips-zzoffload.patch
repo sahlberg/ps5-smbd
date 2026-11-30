@@ -48,6 +48,8 @@ issued, one DMA step, its end looked at) by the bulk receive between frames (its
 only between WRITEs and for the slow cases (a sector partly written, through FatFs). The file is grown before a
 WRITE's data comes (wx_grow_ahead(), when the WRITE is taken): its data waits in lwIP meanwhile, acknowledged; grown
 in the receive, the frames not acknowledged came again and overran SMAP's buffer.
+The ring's free buffers are counted as they change (ring_state()): the bulk receive asks for its room with each
+frame, which went through the ring each time.
 Applies after the other ps2sdk-ps2ips-* patches.
 
 diff -ruN a/common/include/ps2ip_rpc.h b/common/include/ps2ip_rpc.h
@@ -441,7 +443,7 @@ diff -ruN a/iop/tcpip/tcpips/src/irx_imports.h b/iop/tcpip/tcpips/src/irx_import
 diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 --- a/iop/tcpip/tcpips/src/offload.c
 +++ b/iop/tcpip/tcpips/src/offload.c
-@@ -0,0 +1,3438 @@
+@@ -0,0 +1,3452 @@
 +/*
 + * ps2-smbd's SMB2 offload (not in ps2sdk). For a socket the EE has enabled, ps2ips reads the TCP stream
 + * itself and splits it into SMB2 PDUs (a 4-byte length, the 64-byte header, the command's fixed part).
@@ -750,6 +752,21 @@ diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 +static struct ring_buf Ring[RING_BUFS];
 +static int Released;	/* OFFLOAD_OP_RELEASE: no reading ahead any more */
 +static int RingCount;
++/* the buffers RING_FREE (of the RingCount): the bulk receive asks with each frame (sink_space()), which went
++   through the ring each time; kept by ring_state() */
++static volatile int RingFreeN;
++
++/* buffer b's state from now (each change goes through here: the count of free ones follows) */
++static inline void ring_state(struct ring_buf *b, int state)
++{
++	int intr;
++
++	CpuSuspendIntr(&intr);
++	if (b - Ring < RingCount)
++		RingFreeN += (state == RING_FREE) - (b->state == RING_FREE);
++	b->state = state;
++	CpuResumeIntr(intr);
++}
 +static struct {
 +	struct off_file *volatile file;		/* the file read ahead, or NULL */
 +	volatile s64 next;			/* the next offset to read */
@@ -783,7 +800,7 @@ diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 +					}
 +			if (b != NULL) {
 +				want = (u32)MIN((s64)RING_BUF_SIZE, f->size - off);
-+				b->state = RING_READING;
++				ring_state(b, RING_READING);
 +				b->file = f;
 +				b->off = off;
 +				b->len = want;
@@ -799,12 +816,12 @@ diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 +			f->rpos = (n > 0) ? off + n : -1;
 +			CpuSuspendIntr(&intr);
 +			if (n <= 0 || b->gen != Reader.gen) {
-+				b->state = RING_FREE;
++				ring_state(b, RING_FREE);
 +				if (n <= 0 && b->gen == Reader.gen)
 +					Reader.file = NULL;	/* a read error: the bulk send gives up on the data */
 +			} else {
 +				b->len = (u32)n;
-+				b->state = RING_FULL;
++				ring_state(b, RING_FULL);
 +				if ((u32)n < want)
 +					Reader.next = off + n;
 +			}
@@ -835,6 +852,7 @@ diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 +		Ring[i].state = RING_FREE;
 +	}
 +	RingCount = i;
++	RingFreeN = i;
 +	if (RingCount < 3 || (Reader.sema = CreateSema(&sema)) < 0)
 +		return -1;
 +	memset(&t, 0, sizeof(t));
@@ -899,7 +917,7 @@ diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 +	if (p == NULL && !coming) {
 +		for (i = 0; i < RingCount; i++)
 +			if (Ring[i].state == RING_FULL)
-+				Ring[i].state = RING_FREE;
++				ring_state(&Ring[i], RING_FREE);
 +		Reader.file = f;
 +		Reader.next = off & ~(s64)(RING_ALIGN - 1);
 +		Reader.gen++;
@@ -1112,9 +1130,9 @@ diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 +
 +	CpuSuspendIntr(&intr);
 +	if (ok && b->gen == Reader.gen) {
-+		b->state = RING_FULL;
++		ring_state(b, RING_FULL);
 +	} else {
-+		b->state = RING_FREE;
++		ring_state(b, RING_FREE);
 +		if (!ok && b->gen == Reader.gen)
 +			Reader.file = NULL;	/* a drive error: the bulk send gives up on the data */
 +	}
@@ -1220,7 +1238,7 @@ diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 +			nsec = MIN((want + 511) / 512, left);
 +			if ((s64)nsec * 512 < (s64)want)
 +				want = nsec * 512;	/* the fragment ends first: the rest in the next buffer */
-+			b->state = RING_READING;
++			ring_state(b, RING_READING);
 +			b->file = f;
 +			b->off = off;
 +			b->len = want;
@@ -1279,7 +1297,7 @@ diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 +		struct ring_buf *b = &Ring[i];
 +
 +		if (b->state == RING_FULL && b->file == r->file && b->off + b->len <= off) {
-+			b->state = RING_FREE;
++			ring_state(b, RING_FREE);
 +			freed = 1;
 +		}
 +	}
@@ -1298,7 +1316,7 @@ diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 +	Reader.gen++;
 +	for (i = 0; i < RingCount; i++)
 +		if (Ring[i].state == RING_FULL)
-+			Ring[i].state = RING_FREE;
++			ring_state(&Ring[i], RING_FREE);
 +	CpuResumeIntr(intr);
 +}
 +
@@ -1838,7 +1856,7 @@ diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 +			}
 +		}
 +		r->outstanding--;
-+		Ring[WrJob[k].buf].state = RING_FREE;
++		ring_state(&Ring[WrJob[k].buf], RING_FREE);
 +		WrHead++;
 +		CpuResumeIntr(intr);
 +	}
@@ -2176,7 +2194,7 @@ diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 +		CpuSuspendIntr(&intr);
 +		for (i = 0; i < RingCount; i++)
 +			if (Ring[i].state == RING_FREE) {
-+				Ring[i].state = RING_WRITE;
++				ring_state(&Ring[i], RING_WRITE);
 +				Ring[i].file = NULL;
 +				break;
 +			}
@@ -2259,7 +2277,7 @@ diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 +			if (Ring[i].state == RING_READING)
 +				busy = 1;
 +			else
-+				Ring[i].state = RING_FREE;
++				ring_state(&Ring[i], RING_FREE);
 +		}
 +		CpuResumeIntr(intr);
 +		if (busy)
@@ -2731,7 +2749,7 @@ diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 +		ps2ip_bulk_hook(s, 0);
 +	/* WRITEs being taken or not yet answered: their data written (the writer uses their slots), then gone */
 +	if (socks[s].wr_buf)
-+		Ring[socks[s].wr_buf - 1].state = RING_FREE;
++		ring_state(&Ring[socks[s].wr_buf - 1], RING_FREE);
 +	wr_wait(s);
 +	for (i = 0; i < WR_RESP_MAX; i++)
 +		if (WrResp[i].used && WrResp[i].sock == s)
@@ -3199,15 +3217,12 @@ diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 +{
 +	struct off_sock *st = (struct off_sock *)ctx;
 +	u32 space = 0;
-+	int i;
 +
 +	if (st->wr_file->fd < 0)
 +		return 0xffff;
 +	if (st->wr_buf)
 +		space += RING_BUF_SIZE - st->wr_lead - st->wr_fill;
-+	for (i = 0; i < RingCount; i++)
-+		if (Ring[i].state == RING_FREE)
-+			space += RING_BUF_SIZE - RING_ALIGN;	/* what a new buffer takes at least */
++	space += (u32)RingFreeN * (RING_BUF_SIZE - RING_ALIGN);	/* what a new buffer takes at least */
 +	return space;
 +}
 +
@@ -3819,6 +3834,7 @@ diff -ruN a/iop/tcpip/tcpips/src/offload.c b/iop/tcpip/tcpips/src/offload.c
 +		Reader.gen++;
 +		n = RingCount;
 +		RingCount = 0;
++		RingFreeN = 0;
 +		CpuResumeIntr(intr);
 +		for (i = 0; i < n; i++)
 +			if (Ring[i].data != NULL && Ring[i].state != RING_READING) {
