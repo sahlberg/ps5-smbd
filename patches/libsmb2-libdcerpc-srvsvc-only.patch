@@ -2,16 +2,16 @@ libdcerpc with srvsvc alone: the one interface src/rpc.c serves. The other inter
 mapper (which wants <arpa/inet.h>, missing on the PS2) and the tests are not built, and CMake takes the PS2's
 toolchain (CMAKE_SYSTEM_NAME Generic) as well as Linux and FreeBSD (the PS5's).
 
-diff -ru a/libdcerpc/CMakeLists.txt b/libdcerpc/CMakeLists.txt
---- a/libdcerpc/CMakeLists.txt	2026-11-28 13:57:40.647533559 +1000
-+++ b/libdcerpc/CMakeLists.txt	2026-11-28 13:57:40.665383056 +1000
+diff -ruN a/libdcerpc/CMakeLists.txt b/libdcerpc/CMakeLists.txt
+--- a/libdcerpc/CMakeLists.txt
++++ b/libdcerpc/CMakeLists.txt
 @@ -9,7 +9,7 @@
    cmake_minimum_required(VERSION 3.10)
    project(libdcerpc VERSION ${LIBDCERPC_VERSION} LANGUAGES C)
  
 -  if(NOT CMAKE_SYSTEM_NAME MATCHES "^(Linux|FreeBSD)$")
 +  if(NOT CMAKE_SYSTEM_NAME MATCHES "^(Linux|FreeBSD|Generic)$")
-     message(FATAL_ERROR "libdcerpc is only supported on Linux")
+     message(FATAL_ERROR "libdcerpc is only supported on Linux and FreeBSD")
    endif()
  
 @@ -62,7 +62,6 @@
@@ -37,10 +37,10 @@ diff -ru a/libdcerpc/CMakeLists.txt b/libdcerpc/CMakeLists.txt
  
 -enable_testing()
 -add_subdirectory(tests)
-diff -ru a/libdcerpc/dcerpc.c b/libdcerpc/dcerpc.c
---- a/libdcerpc/dcerpc.c	2026-10-31 11:52:08.000000000 +1000
-+++ b/libdcerpc/dcerpc.c	2026-11-28 13:57:40.667790221 +1000
-@@ -83,14 +83,7 @@
+diff -ruN a/libdcerpc/dcerpc.c b/libdcerpc/dcerpc.c
+--- a/libdcerpc/dcerpc.c
++++ b/libdcerpc/dcerpc.c
+@@ -82,14 +82,7 @@
  #include <dcerpc/dcerpc.h>
  #include <dcerpc/dcerpc-dtyp.h>
  #include <dcerpc/srvsvc.h>
@@ -55,7 +55,7 @@ diff -ru a/libdcerpc/dcerpc.c b/libdcerpc/dcerpc.c
  #include "dcerpc-private.h"
  
  struct dcerpc_service *dcerpc_services = NULL;
-@@ -1043,14 +1036,6 @@
+@@ -1056,14 +1049,6 @@
          ctx->packed_drep[0] |= DCERPC_DR_LITTLE_ENDIAN;
  
          dcerpc_register_coder("srvsvc", &srvsvc_interface, srvsvc_procs);

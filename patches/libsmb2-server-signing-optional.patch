@@ -1,39 +1,26 @@
 libsmb2's server required signing for every SMB 2.1 and 3.1.1 session with a password, whatever the client
 asked for, and did not sign the response to a signed request in a session that was not signed (smbclient,
 which signs its tree connect, then failed with ACCESS_DENIED). Now signing is enabled but required only when
-the client requires it (MS-SMB2 3.3.5.5.3); with 3.1.1 the final session setup response is signed in any
-case; and a signed request is verified and gets a signed response in any session (3.3.5.2.4, 3.3.4.1.1).
+the client requires it (MS-SMB2 3.3.5.5.3), and a signed request is verified and gets a signed response in
+any session (3.3.5.2.4, 3.3.4.1.1). (3.1.1's final session setup response libsmb2 signs itself now.)
 Signing a large READ reply costs the PS2's EE close to a second per megabyte.
 
-diff -ru a/include/libsmb2-private.h b/include/libsmb2-private.h
+diff -ruN a/include/libsmb2-private.h b/include/libsmb2-private.h
 --- a/include/libsmb2-private.h
 +++ b/include/libsmb2-private.h
-@@ -238,6 +238,8 @@
-         /* SMB3 encryption keys derived; sealed clients refuse plaintext from here on */
-         uint8_t enc_keys_ready:1;
+@@ -249,6 +249,8 @@
+         /* server: the client's NEGOTIATE had an encryption context */
+         uint8_t enc_cap_offered:1;
          uint8_t signing_key[SMB2_KEY_SIZE];
 +        /* server: the request being answered was signed, so is the reply */
 +        int request_signed;
          uint8_t application_key[SMB2_KEY_SIZE];
-         uint8_t serverin_key[SMB2_KEY_SIZE];
-         uint8_t serverout_key[SMB2_KEY_SIZE];
-diff -ru a/lib/libsmb2.c b/lib/libsmb2.c
+         uint8_t serverin_key[SMB2_ENC_KEY_SIZE_MAX];
+         uint8_t serverout_key[SMB2_ENC_KEY_SIZE_MAX];
+diff -ruN a/lib/libsmb2.c b/lib/libsmb2.c
 --- a/lib/libsmb2.c
 +++ b/lib/libsmb2.c
-@@ -5307,6 +5307,12 @@
-                         pdu->header.status = SMB2_STATUS_MORE_PROCESSING_REQUIRED;
-                 }
-                 else {
-+                        /* SMB 3.1.1: the final response is signed, signed
-+                         * session or not (MS-SMB2 3.3.5.5.3) */
-+                        if (smb2->dialect >= SMB2_VERSION_0311 &&
-+                            have_valid_session_key && smb2->session_key_size) {
-+                                pdu->must_sign = 1;
-+                        }
-                         if (server->handlers && server->handlers->session_established) {
-                                 ret = server->handlers->session_established(server, smb2);
-                                 if (ret) {
-@@ -5478,19 +5484,12 @@
+@@ -6089,19 +6089,12 @@
                          will_sign = 1;
                  }
  
@@ -59,10 +46,10 @@ diff -ru a/lib/libsmb2.c b/lib/libsmb2.c
  
                  if (smb2->seal) {
                          smb2->sign = 0;
-diff -ru a/lib/pdu.c b/lib/pdu.c
+diff -ruN a/lib/pdu.c b/lib/pdu.c
 --- a/lib/pdu.c
 +++ b/lib/pdu.c
-@@ -754,6 +754,7 @@
+@@ -759,6 +759,7 @@
                  }
  
                  if (!p->never_sign && (smb2->sign || p->must_sign ||
@@ -70,10 +57,10 @@ diff -ru a/lib/pdu.c b/lib/pdu.c
                      (p->header.command == SMB2_TREE_CONNECT && smb2->dialect == SMB2_VERSION_0311 && !smb2->seal))) {
                          if (smb2_pdu_add_signature(smb2, p) < 0) {
                                  smb2_set_error(smb2, "Failure to add "
-diff -ru a/lib/socket.c b/lib/socket.c
+diff -ruN a/lib/socket.c b/lib/socket.c
 --- a/lib/socket.c
 +++ b/lib/socket.c
-@@ -1084,7 +1084,16 @@
+@@ -1184,7 +1184,16 @@
           * and never executes it, so there is no key to check it with and
           * nothing to protect.
           */

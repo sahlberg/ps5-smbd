@@ -7,8 +7,8 @@
 # server and decoder fixes (docs/decision-log.md D2).
 set -euo pipefail
 
-LIBSMB2_COMMIT=565460de50d97c451d2692d9fab48314b47e453a  # master, 2026-10-31
-LIBSMB2_SHA256=f439041a248539e0c99e6581cdcf740c773700b4b25180f5862b5dba96147d30
+LIBSMB2_COMMIT=0a371dd39e10877f7b7375a77aaea33ec71818cb  # master, 2026-12-01
+LIBSMB2_SHA256=598f2f209014e7876d3f11bc858a32f1ccd691a959dc89165ae6f90d6d69bb1c
 
 target="${1:-}"
 root="$(cd "$(dirname "$0")/.." && pwd)"
